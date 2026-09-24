@@ -16,7 +16,7 @@ RUN go mod download
 COPY *.go ./
 
 # Build binary
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o telepi_bot main_forcejoin.go backupUsers.go
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o telepi_bot main_forcejoin.go backupUsers.go supabase.go
 
 # Runtime stage
 FROM alpine:latest

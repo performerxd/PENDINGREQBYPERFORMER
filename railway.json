@@ -28,6 +28,14 @@
       "description": "Private channel ID (e.g., -1004427220979). Bot must be admin of the channel.",
       "value": ""
     },
+    "SUPABASE_URL": {
+      "description": "Supabase project URL (https://xxxx.supabase.co)",
+      "value": ""
+    },
+    "SUPABASE_SERVICE_KEY": {
+      "description": "Supabase service_role key (never use the anon key server-side)",
+      "value": ""
+    },
     "GITHUB_TOKEN": {
       "description": "GitHub personal access token for backup (optional)",
       "value": ""

@@ -120,6 +120,16 @@ func joinURL(ctx context.Context) string {
 }
 
 func isAdmin(userID int64) bool {
+	if supabaseEnabled {
+		storeMutex.Lock()
+		defer storeMutex.Unlock()
+		if adminUsers == nil {
+			return false
+		}
+		_, exists := adminUsers[userID]
+		return exists
+	}
+
 	dataDir := "data"
 	filePath := filepath.Join(dataDir, "admins.txt")
 	content, err := os.ReadFile(filePath)
@@ -160,6 +170,13 @@ func markUserVerified(userID int64) {
 	}
 
 	if _, exists := verifiedUsers[userID]; exists {
+		return
+	}
+
+	if supabaseEnabled {
+		// Persist first so a failure is visible, then cache in memory.
+		supabaseMarkVerified(userID)
+		verifiedUsers[userID] = struct{}{}
 		return
 	}
 
@@ -245,11 +262,19 @@ func main() {
 
 	dispatcher := tg.NewUpdateDispatcher()
 
-	backupMgr := NewBackupManager(context.Background())
-	if err := backupMgr.Start(); err != nil {
-		log.Printf("BackupManager failed to start: %v", err)
+	// Storage: Supabase when configured, otherwise legacy data/ files
+	// with the optional GitHub backup.
+	if initSupabaseStore() {
+		loadSupabaseStore(context.Background())
+		log.Println("Storage backend: Supabase")
+	} else {
+		backupMgr := NewBackupManager(context.Background())
+		if err := backupMgr.Start(); err != nil {
+			log.Printf("BackupManager failed to start: %v", err)
+		}
+		defer backupMgr.Stop()
+		log.Println("Storage backend: local data/ files with GitHub backup")
 	}
-	defer backupMgr.Stop()
 
 	sessionDir := "session"
 	if err := os.MkdirAll(sessionDir, 0755); err != nil {
