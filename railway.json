@@ -1,0 +1,41 @@
+{
+  "$schema": "https://railway.app/railway.schema.json",
+  "build": {
+    "builder": "dockerfile"
+  },
+  "deploy": {
+    "startCommand": "go run main_forcejoin.go backupUsers.go",
+    "restartPolicyMaxRetries": 5,
+    "restartPolicyWindowSeconds": 600
+  },
+  "variables": {
+    "API_ID": {
+      "description": "Your Telegram API ID from my.telegram.org",
+      "value": ""
+    },
+    "API_HASH": {
+      "description": "Your Telegram API HASH from my.telegram.org",
+      "value": ""
+    },
+    "BOT_TOKEN": {
+      "description": "Your Telegram Bot Token from @BotFather",
+      "value": ""
+    },
+    "CHANNEL_USERNAME": {
+      "description": "Your channel username WITHOUT @ (e.g., mychannel)",
+      "value": ""
+    },
+    "GITHUB_TOKEN": {
+      "description": "GitHub personal access token for backup (optional)",
+      "value": ""
+    },
+    "REPO_OWNER": {
+      "description": "GitHub username for backups (optional)",
+      "value": ""
+    },
+    "REPO_NAME": {
+      "description": "GitHub repo name for backups (optional)",
+      "value": ""
+    }
+  }
+}
