@@ -21,7 +21,11 @@
       "value": ""
     },
     "CHANNEL_USERNAME": {
-      "description": "Your channel username WITHOUT @ (e.g., mychannel)",
+      "description": "Public channel username WITHOUT @ (leave empty if channel is private)",
+      "value": ""
+    },
+    "CHANNEL_ID": {
+      "description": "Private channel ID (e.g., -1004427220979). Bot must be admin of the channel.",
       "value": ""
     },
     "GITHUB_TOKEN": {

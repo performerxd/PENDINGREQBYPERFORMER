@@ -35,7 +35,89 @@ var (
 	broadcastState       = make(map[int64]int)
 	channelID      int64
 	channelUsername string
+	channelIDEnv         int64
+	cachedChannel        *tg.Channel
+	cachedInviteLink     string
 )
+
+// findChannel locates the target channel: by username when configured,
+// otherwise by CHANNEL_ID in the bot's own dialogs (works for private
+// channels where the bot is an admin).
+func findChannel(ctx context.Context) *tg.Channel {
+	if cachedChannel != nil {
+		return cachedChannel
+	}
+
+	api := botClient.API()
+
+	if channelUsername != "" {
+		result, err := api.ContactsResolveUsername(ctx, channelUsername)
+		if err == nil {
+			for _, ch := range result.Chats {
+				if c, ok := ch.(*tg.Channel); ok {
+					cachedChannel = c
+					channelID = c.ID
+					return c
+				}
+			}
+		} else {
+			log.Printf("Failed to resolve channel username: %v", err)
+		}
+	}
+
+	if channelIDEnv != 0 {
+		result, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
+			OffsetPeer: &tg.InputPeerEmpty{},
+			Limit:      100,
+		})
+		if err != nil {
+			log.Printf("Failed to list dialogs to find channel: %v", err)
+			return nil
+		}
+		if dialogs, ok := result.(*tg.MessagesDialogs); ok {
+			for _, ch := range dialogs.Chats {
+				if c, ok := ch.(*tg.Channel); ok && c.ID == channelIDEnv {
+					cachedChannel = c
+					channelID = c.ID
+					return c
+				}
+			}
+		}
+		log.Printf("Channel %d not found in bot dialogs - make sure the bot is a member/admin of the channel", channelIDEnv)
+	}
+
+	return nil
+}
+
+// joinURL returns the link for the Join Channel button. Public channels use
+// t.me/<username>; private channels get an invite link exported by the bot.
+func joinURL(ctx context.Context) string {
+	if channelUsername != "" {
+		return "https://t.me/" + channelUsername
+	}
+	if cachedInviteLink != "" {
+		return cachedInviteLink
+	}
+
+	c := findChannel(ctx)
+	if c == nil {
+		return ""
+	}
+
+	invite, err := botClient.API().MessagesExportChatInvite(ctx, &tg.MessagesExportChatInviteRequest{
+		Peer: &tg.InputPeerChannel{ChannelID: c.ID, AccessHash: c.AccessHash},
+	})
+	if err != nil {
+		log.Printf("Failed to export invite link: %v", err)
+		return ""
+	}
+
+	if link, ok := invite.(*tg.ChatInviteExported); ok && link.Link != "" {
+		cachedInviteLink = link.Link
+		return link.Link
+	}
+	return ""
+}
 
 func isAdmin(userID int64) bool {
 	dataDir := "data"
@@ -143,9 +225,17 @@ func main() {
 	apiHash := os.Getenv("API_HASH")
 	botToken := os.Getenv("BOT_TOKEN")
 	channelUsername = os.Getenv("CHANNEL_USERNAME")
-	
-	if channelUsername == "" {
-		log.Fatalf("CHANNEL_USERNAME not set in .env")
+
+	channelIDStr := os.Getenv("CHANNEL_ID")
+	if channelUsername == "" && channelIDStr == "" {
+		log.Fatalf("CHANNEL_USERNAME or CHANNEL_ID must be set")
+	}
+	if channelIDStr != "" {
+		id, err := strconv.ParseInt(strings.TrimPrefix(strings.TrimSpace(channelIDStr), "-100"), 10, 64)
+		if err != nil {
+			log.Fatalf("Invalid CHANNEL_ID: %v", err)
+		}
+		channelIDEnv = id
 	}
 
 	apiID, err := strconv.Atoi(apiIDStr)
@@ -223,26 +313,25 @@ func main() {
 					styling.Bold(fmt.Sprintf("Hey %s 👋,\n\nYou must join our channel first to access this bot's features.\n\nJoin now and verify your membership!", firstName)),
 				}
 
-				markup := &tg.ReplyInlineMarkup{
-					Rows: []tg.KeyboardButtonRow{
-						{
-							Buttons: []tg.KeyboardButtonClass{
-								&tg.KeyboardButtonURL{
-									Text: "Join Channel",
-									URL:  fmt.Sprintf("https://t.me/%s", channelUsername),
-								},
+				markup := &tg.ReplyInlineMarkup{}
+				if link := joinURL(ctx); link != "" {
+					markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
+						Buttons: []tg.KeyboardButtonClass{
+							&tg.KeyboardButtonURL{
+								Text: "Join Channel",
+								URL:  link,
 							},
 						},
-						{
-							Buttons: []tg.KeyboardButtonClass{
-								&tg.KeyboardButtonCallback{
-									Text: "Verify Membership",
-									Data: []byte("verify_membership"),
-								},
-							},
+					})
+				}
+				markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
+					Buttons: []tg.KeyboardButtonClass{
+						&tg.KeyboardButtonCallback{
+							Text: "Verify Membership",
+							Data: []byte("verify_membership"),
 						},
 					},
-				}
+				})
 
 				_, err := sender.Answer(e, update).Markup(markup).StyledText(ctx, text...)
 				return err
@@ -263,15 +352,17 @@ func main() {
 							},
 						},
 					},
-					{
-						Buttons: []tg.KeyboardButtonClass{
-							&tg.KeyboardButtonURL{
-								Text: "Join Our Channel",
-								URL:  fmt.Sprintf("https://t.me/%s", channelUsername),
-							},
+				},
+			}
+			if link := joinURL(ctx); link != "" {
+				markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
+					Buttons: []tg.KeyboardButtonClass{
+						&tg.KeyboardButtonURL{
+							Text: "Join Our Channel",
+							URL:  link,
 						},
 					},
-				},
+				})
 			}
 
 			_, err := sender.Answer(e, update).Markup(markup).StyledText(ctx, text...)
@@ -600,54 +691,50 @@ func verifyUserMembership(ctx context.Context, e tg.Entities, userID int64) {
 	bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// Try to resolve channel
-	result, err := api.ContactsResolveUsername(bgCtx, channelUsername)
-	if err != nil {
-		log.Printf("Failed to resolve channel username: %v", err)
+	c := findChannel(bgCtx)
+	if c == nil {
+		log.Printf("Could not locate the channel for verification (is the bot an admin of the channel?)")
 		return
 	}
 
-	for _, ch := range result.Chats {
-		if channel, ok := ch.(*tg.Channel); ok {
-			channelID = channel.ID
-
-			// Check if user is member
-			participant, err := api.ChannelsGetParticipant(bgCtx, &tg.ChannelsGetParticipantRequest{
-				Channel: &tg.InputChannel{
-					ChannelID:  channel.ID,
-					AccessHash: channel.AccessHash,
-				},
-				Participant: &tg.InputPeerUser{UserID: userID},
-			})
-
-				if err == nil && participant != nil {
-					markUserVerified(userID)
-
-					sender := message.NewSender(botClient.API())
-					text := []styling.StyledTextOption{
-						styling.Bold("✅ Verification Complete!\n\nYou are now a verified member. Use /start to access all features."),
-					}
-
-					var inputPeer tg.InputPeerClass
-					inputPeer = &tg.InputPeerUser{UserID: userID}
-
-					_, _ = sender.To(inputPeer).StyledText(bgCtx, text...)
-					return
-				}
-
-				// User not in channel
-				sender := message.NewSender(botClient.API())
-				text := []styling.StyledTextOption{
-					styling.Bold("❌ You are not a member of our channel yet.\n\nPlease join first, then click verify again."),
-				}
-
-				var inputPeer tg.InputPeerClass
-				inputPeer = &tg.InputPeerUser{UserID: userID}
-
-				_, _ = sender.To(inputPeer).StyledText(bgCtx, text...)
-				return
-		}
+	// Prefer the user's access hash from update entities
+	var participantPeer tg.InputPeerClass = &tg.InputPeerUser{UserID: userID}
+	if u, found := e.Users[userID]; found {
+		participantPeer = u.AsInputPeer()
 	}
+
+	participant, err := api.ChannelsGetParticipant(bgCtx, &tg.ChannelsGetParticipantRequest{
+		Channel: &tg.InputChannel{
+			ChannelID:  c.ID,
+			AccessHash: c.AccessHash,
+		},
+		Participant: participantPeer,
+	})
+
+	sender := message.NewSender(botClient.API())
+	var inputPeer tg.InputPeerClass
+	if u, found := e.Users[userID]; found {
+		inputPeer = u.AsInputPeer()
+	} else {
+		inputPeer = &tg.InputPeerUser{UserID: userID}
+	}
+
+	if err == nil && participant != nil {
+		markUserVerified(userID)
+
+		text := []styling.StyledTextOption{
+			styling.Bold("✅ Verification Complete!\n\nYou are now a verified member. Use /start to access all features."),
+		}
+		_, _ = sender.To(inputPeer).StyledText(bgCtx, text...)
+		return
+	}
+
+	log.Printf("Membership check failed for user %d: %v", userID, err)
+
+	text := []styling.StyledTextOption{
+		styling.Bold("❌ You are not a member of our channel yet.\n\nPlease join first, then click verify again."),
+	}
+	_, _ = sender.To(inputPeer).StyledText(bgCtx, text...)
 }
 
 func runBroadcast(adminID int64, msgID int) {
