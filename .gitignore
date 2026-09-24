@@ -1,0 +1,12 @@
+# Environment / secrets
+.env
+
+# Session files
+session/
+
+# Local data (synced via backup manager, not git)
+data/verified_users.txt
+
+# Build artifacts
+telepi_bot
+*.exe

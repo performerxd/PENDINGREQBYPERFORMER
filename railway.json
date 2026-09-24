@@ -4,7 +4,6 @@
     "builder": "dockerfile"
   },
   "deploy": {
-    "startCommand": "go run main_forcejoin.go backupUsers.go",
     "restartPolicyMaxRetries": 5,
     "restartPolicyWindowSeconds": 600
   },

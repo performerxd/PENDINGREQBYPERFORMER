@@ -549,7 +549,7 @@ func main() {
 	})
 
 	g.Go(func() error {
-		return userbotClient.Run(gCtx, func(ctx context.Context) error {
+		err := userbotClient.Run(gCtx, func(ctx context.Context) error {
 			status, err := userbotClient.Auth().Status(ctx)
 			if err != nil {
 				return err
@@ -568,10 +568,14 @@ func main() {
 			}
 			userbotUser = user
 			log.Printf("Userbot logged in successfully as @%s", user.Username)
-			
+
 			<-ctx.Done()
 			return ctx.Err()
 		})
+		if err != nil {
+			log.Printf("Userbot unavailable (%v) - membership verification will use the bot instead", err)
+		}
+		return nil
 	})
 	
 	log.Println("Both clients are running. Press Ctrl+C to stop.")
@@ -582,36 +586,39 @@ func main() {
 }
 
 func verifyUserMembership(ctx context.Context, e tg.Entities, userID int64) {
-	if userbotClient == nil {
+	if botClient == nil {
 		return
+	}
+
+	// Prefer the userbot when it is logged in, otherwise fall back to the
+	// bot itself (requires the bot to be an admin of the channel).
+	api := botClient.API()
+	if userbotClient != nil && userbotUser != nil {
+		api = userbotClient.API()
 	}
 
 	bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	// Try to resolve channel
-	result, err := userbotClient.API().ContactsResolveUsername(bgCtx, &tg.ContactsResolveUsernameRequest{
-		Username: channelUsername,
-	})
+	result, err := api.ContactsResolveUsername(bgCtx, channelUsername)
 	if err != nil {
 		log.Printf("Failed to resolve channel username: %v", err)
 		return
 	}
 
-	switch r := result.(type) {
-	case *tg.ContactsResolvedPeer:
-		for _, ch := range r.Chats {
-			if channel, ok := ch.(*tg.Channel); ok {
-				channelID = channel.ID
+	for _, ch := range result.Chats {
+		if channel, ok := ch.(*tg.Channel); ok {
+			channelID = channel.ID
 
-				// Check if user is member
-				participant, err := userbotClient.API().ChannelsGetParticipant(bgCtx, &tg.ChannelsGetParticipantRequest{
-					Channel: &tg.InputPeerChannel{
-						ChannelID:  channel.ID,
-						AccessHash: channel.AccessHash,
-					},
-					Participant: &tg.InputPeerUser{UserID: userID},
-				})
+			// Check if user is member
+			participant, err := api.ChannelsGetParticipant(bgCtx, &tg.ChannelsGetParticipantRequest{
+				Channel: &tg.InputChannel{
+					ChannelID:  channel.ID,
+					AccessHash: channel.AccessHash,
+				},
+				Participant: &tg.InputPeerUser{UserID: userID},
+			})
 
 				if err == nil && participant != nil {
 					markUserVerified(userID)
@@ -639,7 +646,6 @@ func verifyUserMembership(ctx context.Context, e tg.Entities, userID int64) {
 
 				_, _ = sender.To(inputPeer).StyledText(bgCtx, text...)
 				return
-			}
 		}
 	}
 }
