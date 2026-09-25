@@ -536,7 +536,7 @@ func main() {
 			if !isVerifiedMember(peerUserID) {
 				// User not verified - show join channel button
 				text := []styling.StyledTextOption{
-					styling.Bold(fmt.Sprintf("Hey %s 👋,\n\nYou must join our channel first to access this bot's features.\n\nJoin now and verify your membership!", firstName)),
+					styling.Bold(fmt.Sprintf("Hey %s 👋,\n\nWhat can this bot do?\n\n🤖 I automatically approve new member join requests for channels & groups.\n\n📢 You must join our support channel first to use this bot. Join now and verify your membership!", firstName)),
 				}
 
 				markup := &tg.ReplyInlineMarkup{}
@@ -544,7 +544,7 @@ func main() {
 					markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
 						Buttons: []tg.KeyboardButtonClass{
 							&tg.KeyboardButtonURL{
-								Text: "Join Channel",
+								Text: "📢 Support Channel",
 								URL:  link,
 							},
 						},
@@ -565,36 +565,46 @@ func main() {
 
 			// User is verified - show main menu
 			text := []styling.StyledTextOption{
-				styling.Bold(fmt.Sprintf("Hey %s 👋,\n\nWelcome To Our TelePilot Bot. You can now access all features!", firstName)),
+				styling.Bold(fmt.Sprintf("Hey %s 👋,\n\nWhat can this bot do?\n\n🤖 I automatically approve new member join requests for channels & groups. Add me as an admin with \"Invite Users via Link\" permission and I will handle the rest!\n\n⚡️ /approveall - approve all pending requests\n\n🎁 1 Free Bot For Free Users\n\n👨‍💻 Made by PERFORMERXD", firstName)),
 			}
 
-			markup := &tg.ReplyInlineMarkup{
-				Rows: []tg.KeyboardButtonRow{
-					{
-						Buttons: []tg.KeyboardButtonClass{
-							&tg.KeyboardButtonCallback{
-								Text: "Usage Guide",
-								Data: []byte("usage_guide"),
-							},
-						},
-					},
-				},
-			}
-			if link := joinURL(ctx); link != "" {
+			markup := &tg.ReplyInlineMarkup{}
+			supportLink := joinURL(ctx)
+			if supportLink != "" {
 				markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
 					Buttons: []tg.KeyboardButtonClass{
 						&tg.KeyboardButtonURL{
-							Text: "Join Our Channel",
-							URL:  link,
+							Text: "📢 Support Channel",
+							URL:  supportLink,
+						},
+						&tg.KeyboardButtonURL{
+							Text: "👨‍💻 Developer",
+							URL:  "https://t.me/PERFORMERXD",
+						},
+					},
+				})
+				markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
+					Buttons: []tg.KeyboardButtonClass{
+						&tg.KeyboardButtonURL{
+							Text: "🆓 1 Free Bot For Free Users",
+							URL:  supportLink,
 						},
 					},
 				})
 			}
+			markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
+				Buttons: []tg.KeyboardButtonClass{
+					&tg.KeyboardButtonCallback{
+						Text: "Usage Guide",
+						Data: []byte("usage_guide"),
+					},
+				},
+			})
 
 			_, err := sender.Answer(e, update).Markup(markup).StyledText(ctx, text...)
 			return err
 
-		} else if strings.HasPrefix(msg.Message, "/approveall") {
+		} else if isApproveAllCmd(msg.Message) {
 			sender := message.NewSender(botClient.API())
 
 			if _, isPrivate := msg.PeerID.(*tg.PeerUser); isPrivate {
@@ -758,7 +768,7 @@ func main() {
 
 		trackChat(e, msg.PeerID)
 
-		if !strings.HasPrefix(strings.TrimSpace(msg.Message), "/approveall") {
+		if !isApproveAllCmd(msg.Message) {
 			return nil
 		}
 
@@ -884,20 +894,39 @@ func main() {
 			}
 
 			text = []styling.StyledTextOption{
-				styling.Bold(fmt.Sprintf("Hey %s 👋,\n\nWelcome To Our TelePilot Bot!", firstName)),
+				styling.Bold(fmt.Sprintf("Hey %s 👋,\n\nWhat can this bot do?\n\n🤖 I automatically approve new member join requests for channels & groups. Add me as an admin with \"Invite Users via Link\" permission and I will handle the rest!\n\n⚡️ /approveall - approve all pending requests\n\n🎁 1 Free Bot For Free Users\n\n👨‍💻 Made by PERFORMERXD", firstName)),
 			}
-			markup = &tg.ReplyInlineMarkup{
-				Rows: []tg.KeyboardButtonRow{
-					{
-						Buttons: []tg.KeyboardButtonClass{
-							&tg.KeyboardButtonCallback{
-								Text: "Usage Guide",
-								Data: []byte("usage_guide"),
-							},
+			markup = &tg.ReplyInlineMarkup{}
+			if supportLink := joinURL(ctx); supportLink != "" {
+				markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
+					Buttons: []tg.KeyboardButtonClass{
+						&tg.KeyboardButtonURL{
+							Text: "📢 Support Channel",
+							URL:  supportLink,
+						},
+						&tg.KeyboardButtonURL{
+							Text: "👨‍💻 Developer",
+							URL:  "https://t.me/PERFORMERXD",
 						},
 					},
-				},
+				})
+				markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
+					Buttons: []tg.KeyboardButtonClass{
+						&tg.KeyboardButtonURL{
+							Text: "🆓 1 Free Bot For Free Users",
+							URL:  supportLink,
+						},
+					},
+				})
 			}
+			markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
+				Buttons: []tg.KeyboardButtonClass{
+					&tg.KeyboardButtonCallback{
+						Text: "Usage Guide",
+						Data: []byte("usage_guide"),
+					},
+				},
+			})
 
 		} else {
 			return nil
@@ -1126,6 +1155,13 @@ var (
 	ubPeersAt time.Time
 )
 
+// isApproveAllCmd matches both /approveall and /approve all.
+func isApproveAllCmd(text string) bool {
+	t := strings.ToLower(strings.TrimSpace(text))
+	return t == "/approveall" || strings.HasPrefix(t, "/approveall@") ||
+		t == "/approve all" || strings.HasPrefix(t, "/approve all@")
+}
+
 // userbotLookupChannel returns the userbot-side InputPeer for a chat ID,
 // refreshing the userbot's dialog cache when needed. Access hashes are
 // session-specific, so the userbot must use peers resolved with its own
@@ -1189,56 +1225,66 @@ func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClas
 	}
 	botAPI := botClient.API()
 
-	// Resolve the userbot user with the bot's session (access hashes are
-	// session-specific).
-	res, err := botAPI.ContactsResolveUsername(ctx, userbotUser.Username)
-	if err != nil {
-		return 0, 0, fmt.Errorf("resolve @%s: %w", userbotUser.Username, err)
-	}
-	var ubUser *tg.User
-	for _, u := range res.Users {
-		if us, ok := u.(*tg.User); ok && us.ID == userbotUser.ID {
-			ubUser = us
-		}
-	}
-	if ubUser == nil {
-		return 0, 0, fmt.Errorf("could not resolve @%s", userbotUser.Username)
-	}
-	ubInput := &tg.InputUser{UserID: ubUser.ID, AccessHash: ubUser.AccessHash}
-
-	// Make sure the userbot is in the channel, then grant it admin rights
-	// with "Invite Users" so it can list the pending queue.
-	if _, err := botAPI.ChannelsInviteToChannel(ctx, &tg.ChannelsInviteToChannelRequest{
-		Channel: botChannel,
-		Users:   []tg.InputUserClass{ubInput},
-	}); err != nil {
-		if !strings.Contains(err.Error(), "USER_ALREADY_PARTICIPANT") {
-			return 0, 0, fmt.Errorf("add @%s to the channel: %w", userbotUser.Username, err)
-		}
-	}
-	time.Sleep(2 * time.Second)
-	if _, err := botAPI.ChannelsEditAdmin(ctx, &tg.ChannelsEditAdminRequest{
-		Channel:     botChannel,
-		UserID:      ubInput,
-		AdminRights: tg.ChatAdminRights{InviteUsers: true},
-	}); err != nil {
-		// Non-fatal: if the userbot account already holds the rights (e.g.
-		// it is the channel owner), listing works anyway.
-		log.Printf("Promote @%s failed (continuing): %v", userbotUser.Username, err)
-	}
-
-	// Give the userbot's session a moment to see the new channel, forcing a
-	// dialog refresh on every attempt.
+	// Fast path: the userbot account can already see the channel (e.g. it
+	// belongs to the channel owner) - no invite or promotion needed.
 	var ubPeer tg.InputPeerClass
-	for attempt := 0; attempt < 6; attempt++ {
-		time.Sleep(2 * time.Second)
-		if p := userbotLookupChannel(ctx, channelID, true); p != nil {
-			ubPeer = p
-			break
-		}
+	if p := userbotLookupChannel(ctx, channelID, true); p != nil {
+		ubPeer = p
 	}
+
+	// Otherwise the bot pulls its companion userbot in: add it to the
+	// channel and grant it admin rights with "Invite Users" so it can list
+	// the pending queue.
 	if ubPeer == nil {
-		return 0, 0, fmt.Errorf("@%s joined but its session cannot see the channel yet - run /approveall again in a moment", userbotUser.Username)
+		// Resolve the userbot user with the bot's session (access hashes
+		// are session-specific).
+		res, err := botAPI.ContactsResolveUsername(ctx, userbotUser.Username)
+		if err != nil {
+			return 0, 0, fmt.Errorf("resolve @%s: %w", userbotUser.Username, err)
+		}
+		var ubUser *tg.User
+		for _, u := range res.Users {
+			if us, ok := u.(*tg.User); ok && us.ID == userbotUser.ID {
+				ubUser = us
+			}
+		}
+		if ubUser == nil {
+			return 0, 0, fmt.Errorf("could not resolve @%s", userbotUser.Username)
+		}
+		ubInput := &tg.InputUser{UserID: ubUser.ID, AccessHash: ubUser.AccessHash}
+
+		if _, err := botAPI.ChannelsInviteToChannel(ctx, &tg.ChannelsInviteToChannelRequest{
+			Channel: botChannel,
+			Users:   []tg.InputUserClass{ubInput},
+		}); err != nil {
+			if !strings.Contains(err.Error(), "USER_ALREADY_PARTICIPANT") &&
+				!strings.Contains(err.Error(), "USER_NOT_MUTUAL_CONTACT") {
+				return 0, 0, fmt.Errorf("add @%s to the channel: %w\nMake sure the bot is an admin with 'Invite Users' rights in this channel", userbotUser.Username, err)
+			}
+		}
+		time.Sleep(2 * time.Second)
+		if _, err := botAPI.ChannelsEditAdmin(ctx, &tg.ChannelsEditAdminRequest{
+			Channel:     botChannel,
+			UserID:      ubInput,
+			AdminRights: tg.ChatAdminRights{InviteUsers: true},
+		}); err != nil {
+			// Non-fatal: if the userbot account already holds the rights,
+			// listing works anyway.
+			log.Printf("Promote @%s failed (continuing): %v", userbotUser.Username, err)
+		}
+
+		// Give the userbot's session a moment to see the new channel,
+		// forcing a dialog refresh on every attempt.
+		for attempt := 0; attempt < 6; attempt++ {
+			time.Sleep(2 * time.Second)
+			if p := userbotLookupChannel(ctx, channelID, true); p != nil {
+				ubPeer = p
+				break
+			}
+		}
+		if ubPeer == nil {
+			return 0, 0, fmt.Errorf("@%s joined but its session cannot see the channel yet - run /approveall again in a moment", userbotUser.Username)
+		}
 	}
 
 	importers, hashes, err := fetchPendingJoinRequestersWith(ctx, userbotClient.API(), ubPeer)
@@ -1284,10 +1330,14 @@ func fetchPendingJoinRequestersWith(ctx context.Context, api *tg.Client, peer tg
 	hashes := make(map[int64]int64)
 	seen := make(map[int64]struct{})
 
+	// Offset must advance to the last importer of the previous page,
+	// otherwise every page returns the same first 200 requesters.
+	var offsetUser tg.InputUserClass = &tg.InputUser{}
+
 	for page := 0; page < 50; page++ {
 		result, err := api.MessagesGetChatInviteImporters(ctx, &tg.MessagesGetChatInviteImportersRequest{
 			Peer:       peer,
-			OffsetUser: &tg.InputUser{},
+			OffsetUser: offsetUser,
 			Requested:  true,
 			Limit:      200,
 		})
@@ -1309,6 +1359,9 @@ func fetchPendingJoinRequestersWith(ctx context.Context, api *tg.Client, peer tg
 			seen[req.UserID] = struct{}{}
 			all = append(all, req)
 			fresh++
+			if hash, ok := hashes[req.UserID]; ok {
+				offsetUser = &tg.InputUser{UserID: req.UserID, AccessHash: hash}
+			}
 		}
 
 		if fresh < 200 {
