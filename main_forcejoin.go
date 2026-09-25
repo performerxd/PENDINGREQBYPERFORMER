@@ -66,24 +66,31 @@ func findChannel(ctx context.Context) *tg.Channel {
 	}
 
 	if channelIDEnv != 0 {
-		result, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
-			OffsetPeer: &tg.InputPeerEmpty{},
-			Limit:      100,
+		// Bots cannot call messages.getDialogs (BOT_METHOD_INVALID). For
+		// channels where the bot is a member/admin, channels.getChannels
+		// accepts access_hash = 0 and returns the full channel incl. hash.
+		result, err := api.ChannelsGetChannels(ctx, &tg.ChannelsGetChannelsRequest{
+			ID: []tg.InputChannelClass{&tg.InputChannel{ChannelID: channelIDEnv, AccessHash: 0}},
 		})
 		if err != nil {
-			log.Printf("Failed to list dialogs to find channel: %v", err)
+			log.Printf("Failed to fetch channel %d: %v", channelIDEnv, err)
 			return nil
 		}
-		if dialogs, ok := result.(*tg.MessagesDialogs); ok {
-			for _, ch := range dialogs.Chats {
-				if c, ok := ch.(*tg.Channel); ok && c.ID == channelIDEnv {
-					cachedChannel = c
-					channelID = c.ID
-					return c
-				}
+		var chats []tg.ChatClass
+		switch c := result.(type) {
+		case *tg.MessagesChats:
+			chats = c.Chats
+		case *tg.MessagesChatsSlice:
+			chats = c.Chats
+		}
+		for _, ch := range chats {
+			if c, ok := ch.(*tg.Channel); ok && c.ID == channelIDEnv {
+				cachedChannel = c
+				channelID = c.ID
+				return c
 			}
 		}
-		log.Printf("Channel %d not found in bot dialogs - make sure the bot is a member/admin of the channel", channelIDEnv)
+		log.Printf("Channel %d not found - make sure the bot is a member/admin of the channel", channelIDEnv)
 	}
 
 	return nil
