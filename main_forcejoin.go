@@ -10,9 +10,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gotd/contrib/middleware/floodwait"
@@ -299,6 +301,28 @@ func startScreen(ctx context.Context, userID int64, firstName string, verified b
 			},
 		},
 	})
+	if isAdmin(userID) {
+		m.Rows = append(m.Rows, tg.KeyboardButtonRow{
+			Buttons: []tg.KeyboardButtonClass{
+				&tg.KeyboardButtonCallback{
+					Text: "👥 Groups",
+					Data: []byte("admin_groups"),
+				},
+				&tg.KeyboardButtonCallback{
+					Text: "📣 Broadcast",
+					Data: []byte("admin_broadcast"),
+				},
+			},
+		})
+		m.Rows = append(m.Rows, tg.KeyboardButtonRow{
+			Buttons: []tg.KeyboardButtonClass{
+				&tg.KeyboardButtonCallback{
+					Text: "📊 Statistics",
+					Data: []byte("admin_stats"),
+				},
+			},
+		})
+	}
 	if !verified {
 		m.Rows = append(m.Rows, tg.KeyboardButtonRow{
 			Buttons: []tg.KeyboardButtonClass{
@@ -827,9 +851,14 @@ func main() {
 
 	dispatcher.OnNewMessage(func(ctx context.Context, e tg.Entities, update *tg.UpdateNewMessage) error {
 		msg, ok := update.Message.(*tg.Message)
-		if !ok || msg.Out {
+		if !ok {
 			return nil
 		}
+		if msg.Out {
+			bumpOutgoing()
+			return nil
+		}
+		bumpIncoming()
 
 		var peerUserID int64
 		if peer, ok := msg.PeerID.(*tg.PeerUser); ok {
@@ -846,6 +875,11 @@ func main() {
 				styling.Bold(feedback),
 			}
 			_, _ = sender.To(&tg.InputPeerUser{UserID: peerUserID}).StyledText(ctx, text...)
+			return nil
+		}
+
+		// Feed admin broadcast draft composition (per-admin state machine).
+		if broadcastDraftInput(ctx, e, peerUserID, msg) {
 			return nil
 		}
 
@@ -1142,9 +1176,14 @@ func main() {
 	// UpdateNewMessage - without this, /approveall in channels was ignored.
 	dispatcher.OnNewChannelMessage(func(ctx context.Context, e tg.Entities, update *tg.UpdateNewChannelMessage) error {
 		msg, ok := update.Message.(*tg.Message)
-		if !ok || msg.Out {
+		if !ok {
 			return nil
 		}
+		if msg.Out {
+			bumpOutgoing()
+			return nil
+		}
+		bumpIncoming()
 
 		trackChat(e, msg.PeerID)
 
@@ -1321,6 +1360,86 @@ func main() {
 				firstName = user.FirstName
 			}
 			text, markup = startScreen(ctx, update.UserID, firstName, isVerifiedMember(update.UserID))
+
+		} else if data == "admin_groups" || strings.HasPrefix(data, "admin_groups:") {
+			// Server-side admin authorization: non-admins are silently ignored.
+			if !isAdmin(update.UserID) {
+				return nil
+			}
+			page := 0
+			if s := strings.TrimPrefix(data, "admin_groups"); s != "" {
+				page, _ = strconv.Atoi(strings.TrimPrefix(s, ":"))
+			}
+			text, markup = adminGroupsScreen(ctx, page)
+
+		} else if strings.HasPrefix(data, "admin_group:") {
+			if !isAdmin(update.UserID) {
+				return nil
+			}
+			gid, _ := strconv.ParseInt(strings.TrimPrefix(data, "admin_group:"), 10, 64)
+			text, markup = adminGroupDetail(ctx, gid)
+
+		} else if data == "admin_broadcast" {
+			if !isAdmin(update.UserID) {
+				return nil
+			}
+			bc := getAdminBC(update.UserID)
+			if bc == nil || bc.State == "completed" || bc.State == "cancelled" {
+				bc = &adminBroadcast{State: "draft"}
+				setAdminBC(update.UserID, bc)
+			}
+			if bc.State == running_state {
+				text = []styling.StyledTextOption{
+					styling.Bold(broadcastProgressText(bc, "")),
+				}
+				markup = broadcastButtons(false)
+			} else if bc.State == "paused" {
+				text = []styling.StyledTextOption{
+					styling.Bold(broadcastProgressText(bc, "⏸ The broadcast is paused.")),
+				}
+				markup = broadcastButtons(true)
+			} else {
+				text = adminBroadcastIntro(update.UserID)
+			}
+
+		} else if data == "admin_stats" {
+			if !isAdmin(update.UserID) {
+				return nil
+			}
+			text = adminStatsScreen(botUsername)
+
+		} else if data == "admin_bc_pause" {
+			if !isAdmin(update.UserID) {
+				return nil
+			}
+			if bc := getAdminBC(update.UserID); bc != nil {
+				bc.PauseFlag.Store(true)
+			}
+			text = []styling.StyledTextOption{
+				styling.Bold("⏸ Pausing the broadcast..."),
+			}
+
+		} else if data == "admin_bc_resume" {
+			if !isAdmin(update.UserID) {
+				return nil
+			}
+			if bc := getAdminBC(update.UserID); bc != nil {
+				bc.PauseFlag.Store(false)
+			}
+			text = []styling.StyledTextOption{
+				styling.Bold("▶️ Resuming the broadcast..."),
+			}
+
+		} else if data == "admin_bc_cancel" {
+			if !isAdmin(update.UserID) {
+				return nil
+			}
+			if bc := getAdminBC(update.UserID); bc != nil {
+				bc.CancelFlag.Store(true)
+			}
+			text = []styling.StyledTextOption{
+				styling.Bold("⏹ Cancelling the broadcast..."),
+			}
 
 		} else {
 			return nil
@@ -1593,7 +1712,898 @@ func trackChat(e tg.Entities, peerID tg.PeerClass) {
 	trackMu.Lock()
 	trackedChats[id] = peer
 	trackMu.Unlock()
+	saveTrackedChats(e)
 }
+
+// ---------------- admin panel: groups / broadcast / statistics ----------------
+
+// trackedChatRow is the persisted form of a chat the bot has seen.
+type trackedChatRow struct {
+	Type       string `json:"type"` // supergroup | group | channel
+	Title      string `json:"title"`
+	AccessHash int64  `json:"access_hash"`
+}
+
+var trackedTitles = make(map[int64]trackedChatRow)
+
+var trackedFile = filepath.Join("data", "tracked_chats.json")
+
+func saveTrackedChats(e tg.Entities) {
+	trackMu.Lock()
+	defer trackMu.Unlock()
+	for id, peer := range trackedChats {
+		row, exists := trackedTitles[id]
+		if !exists {
+			row = trackedChatRow{AccessHash: chatAccessHash(peer)}
+		}
+		switch peer.(type) {
+		case *tg.InputPeerChannel:
+			row.Type = "supergroup"
+		case *tg.InputPeerChat:
+			row.Type = "group"
+		}
+		if e != nil {
+			if ch, found := e.Channels[id]; found {
+				row.Title = ch.Title
+				row.AccessHash = ch.AccessHash
+				if ch.Megagroup {
+					row.Type = "supergroup"
+				} else {
+					row.Type = "channel"
+				}
+			}
+			if ch, found := e.Chats[id]; found {
+				row.Title = ch.Title
+				row.Type = "group"
+			}
+		}
+		trackedTitles[id] = row
+	}
+	m := make(map[int64]trackedChatRow, len(trackedTitles))
+	for id, row := range trackedTitles {
+		m[id] = row
+	}
+	if raw, err := json.Marshal(m); err == nil {
+		if err := os.MkdirAll(filepath.Dir(trackedFile), 0o755); err == nil {
+			_ = os.WriteFile(trackedFile, raw, 0o644)
+		}
+	}
+}
+
+func chatAccessHash(peer tg.InputPeerClass) int64 {
+	switch p := peer.(type) {
+	case *tg.InputPeerChannel:
+		return p.AccessHash
+	}
+	return 0
+}
+
+func loadTrackedChats() {
+	trackMu.Lock()
+	defer trackMu.Unlock()
+	raw, err := os.ReadFile(trackedFile)
+	if err != nil {
+		return
+	}
+	var m map[int64]trackedChatRow
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return
+	}
+	for id, row := range m {
+		trackedTitles[id] = row
+		if _, ok := trackedChats[id]; !ok {
+			switch row.Type {
+			case "supergroup", "channel":
+				trackedChats[id] = &tg.InputPeerChannel{ChannelID: id, AccessHash: row.AccessHash}
+			case "group":
+				trackedChats[id] = &tg.InputPeerChat{ChatID: id}
+			}
+		}
+	}
+}
+
+var (
+	botSelfMu sync.Mutex
+	botSelf   *tg.User
+)
+
+// botSelfUser returns the bot's own user object (cached).
+func botSelfUser(ctx context.Context) *tg.User {
+	botSelfMu.Lock()
+	defer botSelfMu.Unlock()
+	if botSelf != nil {
+		return botSelf
+	}
+	users, err := botClient.API().UsersGetUsers(ctx, []tg.InputUserClass{&tg.InputUserSelf{}})
+	if err != nil || len(users) == 0 {
+		return nil
+	}
+	if u, ok := users[0].(*tg.User); ok {
+		botSelf = u
+	}
+	return botSelf
+}
+
+// groupInfo is one group/supergroup where the bot is (still) an admin.
+type groupInfo struct {
+	ID      int64
+	Type    string // supergroup | group
+	Title   string
+	Members int
+	AccessHash int64
+}
+
+var (
+	groupCacheMu sync.Mutex
+	groupCache   []groupInfo
+	groupCacheAt time.Time
+)
+
+// collectGroups lists every group/supergroup the bot is currently an admin
+// of, with live member counts. Chats the bot left, was removed from, or is
+// no longer admin in are excluded.
+func collectGroups(ctx context.Context) []groupInfo {
+	groupCacheMu.Lock()
+	if groupCache != nil && time.Since(groupCacheAt) < time.Minute {
+		out := groupCache
+		groupCacheMu.Unlock()
+		return out
+	}
+	groupCacheMu.Unlock()
+
+	self := botSelfUser(ctx)
+
+	loadTrackedChats()
+	trackMu.Lock()
+	chats := make(map[int64]tg.InputPeerClass, len(trackedChats))
+	for id, p := range trackedChats {
+		chats[id] = p
+	}
+	trackMu.Unlock()
+
+	var out []groupInfo
+	for id, peer := range chats {
+		row, ok := trackedTitles[id]
+		if !ok {
+			continue
+		}
+		switch row.Type {
+		case "supergroup":
+			ipc, ok := peer.(*tg.InputPeerChannel)
+			if !ok {
+				continue
+			}
+			input := &tg.InputChannel{ChannelID: ipc.ChannelID, AccessHash: ipc.AccessHash}
+			// Bot must still be admin there.
+			if self != nil {
+				if _, err := botClient.API().ChannelsGetParticipant(ctx, &tg.ChannelsGetParticipantRequest{
+					Channel:     input,
+					Participant: &tg.InputUser{UserID: self.ID, AccessHash: self.AccessHash},
+				}); err != nil {
+					continue
+				}
+			}
+			full, err := botClient.API().ChannelsGetFullChannel(ctx, &tg.ChannelsGetFullChannelRequest{Channel: input})
+			if err != nil {
+				continue
+			}
+			var f *tg.ChannelFull
+			if fc, ok := full.(*tg.ChannelFull); ok {
+				f = fc
+			} else if fc, ok := full.(*tg.MessagesChatFull); ok {
+				if cf, ok := fc.FullChat.(*tg.ChannelFull); ok {
+					f = cf
+				}
+			}
+			if f == nil {
+				continue
+			}
+			out = append(out, groupInfo{ID: id, Type: "supergroup", Title: row.Title, Members: f.ParticipantsCount, AccessHash: ipc.AccessHash})
+
+		case "group":
+			full, err := botClient.API().ChatsGetFullChat(ctx, &tg.ChatsGetFullChatRequest{ChatID: id})
+			if err != nil {
+				continue
+			}
+			mcf, ok := full.(*tg.MessagesChatFull)
+			if !ok {
+				continue
+			}
+			cf, ok := mcf.FullChat.(*tg.ChatFull)
+			if !ok {
+				continue
+			}
+			// Basic groups: our admin rights come back on the chat object.
+			isAdminChat := false
+			for _, c := range mcf.Chats {
+				if chat, ok := c.(*tg.Chat); ok && chat.ID == id && chat.AdminRights != nil {
+					isAdminChat = true
+					if row.Title == "" {
+						row.Title = chat.Title
+					}
+				}
+			}
+			if !isAdminChat {
+				continue
+			}
+			out = append(out, groupInfo{ID: id, Type: "group", Title: row.Title, Members: cf.ParticipantsCount})
+		}
+	}
+
+	sort.Slice(out, func(i, j int) bool { return out[i].Members > out[j].Members })
+
+	groupCacheMu.Lock()
+	groupCache = out
+	groupCacheAt = time.Now()
+	groupCacheMu.Unlock()
+	return out
+}
+
+// adminGroupsScreen renders the paginated Groups panel.
+func adminGroupsScreen(ctx context.Context, page int) ([]styling.StyledTextOption, *tg.ReplyInlineMarkup) {
+	groups := collectGroups(ctx)
+
+	combined := 0
+	for _, g := range groups {
+		combined += g.Members
+	}
+
+	text := []styling.StyledTextOption{
+		styling.Bold(fmt.Sprintf("Groups\n\n👥 Total groups: %d\n👤 Combined members: %s", len(groups), formatNumber(int64(combined)))),
+	}
+
+	m := &tg.ReplyInlineMarkup{}
+	const perPage = 8
+	start := page * perPage
+	end := start + perPage
+	if end > len(groups) {
+		end = len(groups)
+	}
+	for _, g := range groups[start:end] {
+		m.Rows = append(m.Rows, tg.KeyboardButtonRow{
+			Buttons: []tg.KeyboardButtonClass{
+				&tg.KeyboardButtonCallback{
+					Text: fmt.Sprintf("%s — %s", g.Title, formatNumber(int64(g.Members))),
+					Data: []byte(fmt.Sprintf("admin_group:%d", g.ID)),
+				},
+			},
+		})
+	}
+
+	var nav []tg.KeyboardButtonClass
+	if page > 0 {
+		nav = append(nav, &tg.KeyboardButtonCallback{Text: "⬅️ Prev", Data: []byte(fmt.Sprintf("admin_groups:%d", page-1))})
+	}
+	if end < len(groups) {
+		nav = append(nav, &tg.KeyboardButtonCallback{Text: "Next ➡️", Data: []byte(fmt.Sprintf("admin_groups:%d", page+1))})
+	}
+	if len(nav) > 0 {
+		m.Rows = append(m.Rows, tg.KeyboardButtonRow{Buttons: nav})
+	}
+	m.Rows = append(m.Rows, tg.KeyboardButtonRow{
+		Buttons: []tg.KeyboardButtonClass{
+			&tg.KeyboardButtonCallback{Text: "🏠 Main Menu", Data: []byte("got_it")},
+		},
+	})
+	return text, m
+}
+
+// adminGroupDetail renders one group's info with a Back button.
+func adminGroupDetail(ctx context.Context, id int64) ([]styling.StyledTextOption, *tg.ReplyInlineMarkup) {
+	groups := collectGroups(ctx)
+	text := []styling.StyledTextOption{
+		styling.Bold("Group not found or the bot is no longer an admin there."),
+	}
+	for _, g := range groups {
+		if g.ID != id {
+			continue
+		}
+		text = []styling.StyledTextOption{
+			styling.Bold(fmt.Sprintf("👥 %s\n\nType: %s\nMembers: %s\n\n🤖 The bot auto-approves new join requests in this group.", g.Title, g.Type, formatNumber(int64(g.Members)))),
+		}
+		break
+	}
+	m := &tg.ReplyInlineMarkup{
+		Rows: []tg.KeyboardButtonRow{
+			{
+				Buttons: []tg.KeyboardButtonClass{
+					&tg.KeyboardButtonCallback{Text: "⬅️ Back", Data: []byte("admin_groups:0")},
+					&tg.KeyboardButtonCallback{Text: "🏠 Main Menu", Data: []byte("got_it")},
+				},
+			},
+		},
+	}
+	return text, m
+}
+
+// formatNumber renders 8421 as 8,421.
+func formatNumber(n int64) string {
+	s := strconv.FormatInt(n, 10)
+	if len(s) <= 3 {
+		return s
+	}
+	var parts []string
+	for len(s) > 3 {
+		parts = append([]string{s[len(s)-3:]}, parts...)
+		s = s[:len(s)-3]
+	}
+	parts = append([]string{s}, parts...)
+	return strings.Join(parts, ",")
+}
+
+// ---------------- per-admin broadcast state machine ----------------
+
+type bcItem struct {
+	Peer  tg.InputPeerClass `json:"-"`
+	PeerUserID  int64  `json:"peer_user_id"`
+	PeerHash    int64  `json:"peer_hash"`
+	MsgID int   `json:"msg_id"`
+}
+
+type adminBroadcast struct {
+	State    string // draft | confirming | running | paused | cancelled | completed
+	Items    []bcItem
+	Silent   bool
+	Total    int
+	Sent     int64
+	Blocked  int64
+	ProgressMsgID int
+	ProgressPeer  tg.InputPeerClass
+	PauseFlag  atomic.Bool
+	CancelFlag atomic.Bool
+}
+
+var (
+	adminBroadcasts = make(map[int64]*adminBroadcast)
+	bcMu            sync.Mutex
+)
+
+func getAdminBC(adminID int64) *adminBroadcast {
+	bcMu.Lock()
+	defer bcMu.Unlock()
+	return adminBroadcasts[adminID]
+}
+
+func setAdminBC(adminID int64, bc *adminBroadcast) {
+	bcMu.Lock()
+	defer bcMu.Unlock()
+	if bc == nil {
+		delete(adminBroadcasts, adminID)
+	} else {
+		adminBroadcasts[adminID] = bc
+	}
+}
+
+func totalBroadcastUsers() int {
+	userFileMutex.Lock()
+	defer userFileMutex.Unlock()
+	if verifiedUsers == nil {
+		initVerifiedUsers()
+	}
+	return len(verifiedUsers)
+}
+
+// adminBroadcastIntro is the first screen of the Broadcast flow.
+func adminBroadcastIntro(adminID int64) []styling.StyledTextOption {
+	return []styling.StyledTextOption{
+		styling.Bold(fmt.Sprintf("A broadcast post will be sent to %s users of all language.\n\nSend one or multiple messages you want to include in the post. It can be anything — text, photo, video, sticker, etc.\n\nType /silent to send the messages without sound.\nType /cancel to cancel the operation.", formatNumber(int64(totalBroadcastUsers())))),
+	}
+}
+
+const bcAddedText = "This message has been added to the post. You can continue to send messages.\n\n/preview — preview the broadcast post\n/cancel — cancel the current operation\n\nType /done to send this broadcast post."
+
+const bcConfirmText = "Are you sure you want to send this broadcast post?\n\nType /send to confirm or /back to go to the main menu."
+
+// broadcastDraftInput intercepts messages from an admin that is building or
+// sending a broadcast. Returns true when the message was consumed.
+func broadcastDraftInput(ctx context.Context, e tg.Entities, adminID int64, msg *tg.Message) bool {
+	if adminID == 0 || !isAdmin(adminID) {
+		return false
+	}
+	bc := getAdminBC(adminID)
+	if bc == nil || bc.State == running_state || bc.State == "paused" || bc.State == "completed" || bc.State == "cancelled" {
+		return false
+	}
+
+	// Draft flow only applies to private chats with the bot.
+	adminPeer, isPM := msg.PeerID.(*tg.PeerUser)
+	if !isPM {
+		return false
+	}
+	var peer tg.InputPeerClass = &tg.InputPeerUser{UserID: adminID}
+	if u, found := e.Users[adminID]; found {
+		peer = u.AsInputPeer()
+	}
+	_ = adminPeer
+
+	sender := message.NewSender(botClient.API())
+	reply := func(text string, markup *tg.ReplyInlineMarkup) {
+		t := []styling.StyledTextOption{styling.Bold(text)}
+		if markup == nil {
+			_, _ = sender.To(peer).StyledText(ctx, t...)
+			return
+		}
+		_, _ = sender.To(peer).Markup(markup).StyledText(ctx, t...)
+	}
+
+	cmd := strings.ToLower(strings.TrimSpace(msg.Message))
+
+	switch cmd {
+	case "/cancel":
+		bc.State = "cancelled"
+		bc.Items = nil
+		setAdminBC(adminID, bc)
+		reply("❌ The broadcast post has been cancelled.", nil)
+		return true
+
+	case "/silent":
+		if bc.State != "draft" {
+			reply("Silence can only be toggled while composing the post.", nil)
+			return true
+		}
+		bc.Silent = true
+		setAdminBC(adminID, bc)
+		reply("🔇 The post will be sent without sound. Send more messages, /preview, or /done.", nil)
+		return true
+
+	case "/preview":
+		if len(bc.Items) == 0 {
+			reply("The post is empty. Send at least one message first.", nil)
+			return true
+		}
+		ids := make([]int, 0, len(bc.Items))
+		rands := make([]int64, 0, len(bc.Items))
+		for _, it := range bc.Items {
+			ids = append(ids, it.MsgID)
+			rands = append(rands, rand.Int63())
+		}
+		_, err := botClient.API().MessagesForwardMessages(ctx, &tg.MessagesForwardMessagesRequest{
+			FromPeer: peer,
+			ToPeer:   &tg.InputPeerSelf{},
+			ID:       ids,
+			RandomID: rands,
+			Silent:   bc.Silent,
+		})
+		if err != nil {
+			reply("❌ Preview failed: "+err.Error(), nil)
+		}
+		return true
+
+	case "/done":
+		if len(bc.Items) == 0 {
+			reply("The post is empty. Send at least one message first.", nil)
+			return true
+		}
+		bc.State = "confirming"
+		setAdminBC(adminID, bc)
+		reply(bcConfirmText, nil)
+		return true
+
+	case "/back":
+		if bc.State == "confirming" {
+			bc.State = "draft"
+			setAdminBC(adminID, bc)
+			reply("↩️ Back to composing. Send more messages, /preview, or /done.", nil)
+			return true
+		}
+		return true
+
+	case "/send":
+		if bc.State != "confirming" {
+			reply("Compose the post first and type /done to confirm.", nil)
+			return true
+		}
+		// Prevent duplicate broadcasts.
+		bcMu.Lock()
+		if cur := adminBroadcasts[adminID]; cur != nil && cur.State == running_state {
+			bcMu.Unlock()
+			reply("⏳ A broadcast is already running for you. Use the progress message to pause or cancel it.", nil)
+			return true
+		}
+		bc.State = running_state
+		bc.Sent = 0
+		bc.Blocked = 0
+		bc.Total = totalBroadcastUsers()
+		bc.PauseFlag.Store(false)
+		bc.CancelFlag.Store(false)
+		bcMu.Unlock()
+		reply(fmt.Sprintf("🕐 Sending of the broadcast post to %s users is started!\n\nSent: 0 from %d (0%%)\nBlocked: 0\nWaiting: %s", formatNumber(int64(bc.Total)), bc.Total, formatNumber(int64(bc.Total))), nil)
+		go runAdminBroadcast(adminID)
+		return true
+	}
+
+	// Regular content: add to the draft (only while composing/confirming).
+	if bc.State == "draft" || bc.State == "confirming" {
+		bc.Items = append(bc.Items, bcItem{Peer: peer, PeerUserID: adminID, MsgID: msg.ID})
+		if bc.State == "confirming" {
+			bc.State = "draft"
+		}
+		setAdminBC(adminID, bc)
+		reply(bcAddedText, nil)
+		return true
+	}
+	return true
+}
+
+const running_state = "running"
+
+// broadcastProgressText renders the live progress message.
+func broadcastProgressText(bc *adminBroadcast, note string) string {
+	waiting := bc.Total - int(bc.Sent) - int(bc.Blocked)
+	if waiting < 0 {
+		waiting = 0
+	}
+	pct := 0
+	if bc.Total > 0 {
+		pct = int(bc.Sent) * 100 / bc.Total
+	}
+	s := fmt.Sprintf("🕐 Sending of the broadcast post to %s users is started!\n\nSent: %s from %s (%d%%)\nBlocked: %s\nWaiting: %s\n\nDate and time of statistics update:\n%s",
+		formatNumber(int64(bc.Total)), formatNumber(bc.Sent), formatNumber(int64(bc.Total)), pct,
+		formatNumber(bc.Blocked), formatNumber(int64(waiting)),
+		time.Now().Format("02 Jan 2006, 15:04:05"))
+	if note != "" {
+		s += "\n\n" + note
+	}
+	s += "\n\n⚠️ Pausing and completely canceling a broadcast is not done instantly, but within approximately 30 seconds."
+	return s
+}
+
+func broadcastButtons(paused bool) *tg.ReplyInlineMarkup {
+	if paused {
+		return &tg.ReplyInlineMarkup{
+			Rows: []tg.KeyboardButtonRow{
+				{
+					Buttons: []tg.KeyboardButtonClass{
+						&tg.KeyboardButtonCallback{Text: "▶️ Resume the broadcast", Data: []byte("admin_bc_resume")},
+						&tg.KeyboardButtonCallback{Text: "⏹ Cancel the broadcast", Data: []byte("admin_bc_cancel")},
+					},
+				},
+			},
+		}
+	}
+	return &tg.ReplyInlineMarkup{
+		Rows: []tg.KeyboardButtonRow{
+			{
+				Buttons: []tg.KeyboardButtonClass{
+					&tg.KeyboardButtonCallback{Text: "⏸ Pause the broadcast", Data: []byte("admin_bc_pause")},
+					&tg.KeyboardButtonCallback{Text: "⏹ Cancel the broadcast", Data: []byte("admin_bc_cancel")},
+				},
+			},
+		},
+	}
+}
+
+// editBroadcastProgress updates the live progress message (best effort).
+func editBroadcastProgress(ctx context.Context, bc *adminBroadcast, note string, paused bool) {
+	if bc.ProgressMsgID == 0 || bc.ProgressPeer == nil {
+		return
+	}
+	_, err := botClient.API().MessagesEditMessage(ctx, &tg.MessagesEditMessageRequest{
+		Peer:    bc.ProgressPeer,
+		ID:      bc.ProgressMsgID,
+		Message: broadcastProgressText(bc, note),
+		Markup:  broadcastButtons(paused),
+	})
+	if err != nil {
+		log.Printf("Progress update failed: %v", err)
+	}
+}
+
+// runAdminBroadcast sends the draft to all users in the background with
+// flood handling, pause and cancel support.
+func runAdminBroadcast(adminID int64) {
+	ctx := context.Background()
+	bcMu.Lock()
+	bc := adminBroadcasts[adminID]
+	bcMu.Unlock()
+	if bc == nil || len(bc.Items) == 0 {
+		return
+	}
+
+	userFileMutex.Lock()
+	if verifiedUsers == nil {
+		initVerifiedUsers()
+	}
+	users := make([]int64, 0, len(verifiedUsers))
+	for u := range verifiedUsers {
+		users = append(users, u)
+	}
+	userFileMutex.Unlock()
+
+	bcMu.Lock()
+	bc.Total = len(users)
+	bc.ProgressPeer = bc.Items[0].Peer
+	bcMu.Unlock()
+
+	// Initial progress message carrying the pause/cancel buttons.
+	ids := make([]int, 0, len(bc.Items))
+	rands := make([]int64, 0, len(bc.Items))
+	for _, it := range bc.Items {
+		ids = append(ids, it.MsgID)
+		rands = append(rands, rand.Int63())
+	}
+	sender := message.NewSender(botClient.API())
+	if sent, err := sender.To(bc.ProgressPeer).Markup(broadcastButtons(false)).StyledText(ctx,
+		styling.Bold(broadcastProgressText(bc, ""))...); err == nil && sent != nil {
+		if ups, ok := sent.(*tg.Updates); ok {
+			for _, u := range ups.Updates {
+				if mu, ok := u.(*tg.UpdateNewMessage); ok {
+					if m, ok := mu.Message.(*tg.Message); ok {
+						bcMu.Lock()
+						bc.ProgressMsgID = m.ID
+						bcMu.Unlock()
+					}
+				}
+			}
+		}
+	}
+
+	lastEdit := time.Now()
+	justPaused := false
+
+	for _, uid := range users {
+		// Honor pause / cancel promptly.
+		for bc.PauseFlag.Load() && !bc.CancelFlag.Load() {
+			if !justPaused {
+				justPaused = true
+				bcMu.Lock()
+				bc.State = "paused"
+				bcMu.Unlock()
+				editBroadcastProgress(ctx, bc, "⏸ The broadcast is paused.", true)
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		if bc.CancelFlag.Load() {
+			break
+		}
+		if justPaused {
+			justPaused = false
+			bcMu.Lock()
+			bc.State = running_state
+			bcMu.Unlock()
+			editBroadcastProgress(ctx, bc, "", false)
+		}
+
+		if isBlockedUser(uid) {
+			bcMu.Lock()
+			bc.Blocked++
+			bcMu.Unlock()
+		} else if peer := lookupUserPeer(uid); peer != nil {
+			ok := false
+			var fwdErr error
+			for attempt := 0; attempt < 2; attempt++ {
+				_, fwdErr = botClient.API().MessagesForwardMessages(ctx, &tg.MessagesForwardMessagesRequest{
+					FromPeer: bc.Items[0].Peer,
+					ToPeer:   peer,
+					ID:       ids,
+					RandomID: rands,
+					Silent:   bc.Silent,
+					DropAuthor: bc.Silent == false && false,
+				})
+				if fwdErr == nil {
+					ok = true
+					break
+				}
+				// Flood limit: wait what Telegram asked for (capped), retry once.
+				if wait, ok2 := parseFloodWait(fwdErr.Error()); ok2 {
+					time.Sleep(time.Duration(wait) * time.Second)
+					continue
+				}
+				break
+			}
+			if ok {
+				bcMu.Lock()
+				bc.Sent++
+				bcMu.Unlock()
+				bumpOutgoing()
+			} else {
+				bcMu.Lock()
+				bc.Blocked++
+				bcMu.Unlock()
+				if strings.Contains(fwdErr.Error(), "USER_IS_BLOCKED") || strings.Contains(fwdErr.Error(), "PEER_ID_INVALID") {
+					markBlockedUser(uid)
+				}
+			}
+		} else {
+			// Never interacted with the bot in a way we can reach.
+			bcMu.Lock()
+			bc.Blocked++
+			bcMu.Unlock()
+		}
+
+		if time.Since(lastEdit) >= 5*time.Second {
+			lastEdit = time.Now()
+			editBroadcastProgress(ctx, bc, "", false)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	finalState := "completed"
+	note := "✅ The broadcast has been completed."
+	if bc.CancelFlag.Load() {
+		finalState = "cancelled"
+		note = "⏹ The broadcast has been cancelled."
+	}
+	bcMu.Lock()
+	bc.State = finalState
+	bcMu.Unlock()
+	editBroadcastProgress(ctx, bc, note, false)
+	setAdminBC(adminID, bc)
+}
+
+// parseFloodWait extracts FLOOD_WAIT_<n> seconds from a gotd error string.
+func parseFloodWait(errText string) (int, bool) {
+	idx := strings.Index(errText, "FLOOD_WAIT_")
+	if idx < 0 {
+		return 0, false
+	}
+	numStr := ""
+	for _, r := range errText[idx+len("FLOOD_WAIT_"):] {
+		if r < '0' || r > '9' {
+			break
+		}
+		numStr += string(r)
+	}
+	n, err := strconv.Atoi(numStr)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	if n > 60 {
+		n = 60
+	}
+	return n, true
+}
+
+func lookupUserPeer(id int64) tg.InputPeerClass {
+	loadUserPeers()
+	trackMu.Lock()
+	defer trackMu.Unlock()
+	return userPeers[id]
+}
+
+// ---------------- statistics: real counters ----------------
+
+var (
+	msgIncoming atomic.Int64
+	msgOutgoing atomic.Int64
+	statsLoaded bool
+	statsMu     sync.Mutex
+	lastStatsSave time.Time
+)
+
+var (
+	statsFile   = filepath.Join("data", "msg_stats.json")
+	blockedFile = filepath.Join("data", "blocked_users.json")
+	blockedMu     sync.Mutex
+	blockedSet    = make(map[int64]struct{})
+	blockedLoaded bool
+)
+
+type msgStatsRow struct {
+	Incoming int64 `json:"incoming"`
+	Outgoing int64 `json:"outgoing"`
+}
+
+func loadStats() {
+	statsMu.Lock()
+	defer statsMu.Unlock()
+	if statsLoaded {
+		return
+	}
+	statsLoaded = true
+	raw, err := os.ReadFile(statsFile)
+	if err != nil {
+		return
+	}
+	var row msgStatsRow
+	if err := json.Unmarshal(raw, &row); err == nil {
+		msgIncoming.Store(row.Incoming)
+		msgOutgoing.Store(row.Outgoing)
+	}
+}
+
+func saveStatsLocked() {
+	if time.Since(lastStatsSave) < 30*time.Second {
+		return
+	}
+	lastStatsSave = time.Now()
+	row := msgStatsRow{Incoming: msgIncoming.Load(), Outgoing: msgOutgoing.Load()}
+	if raw, err := json.Marshal(row); err == nil {
+		if err := os.MkdirAll(filepath.Dir(statsFile), 0o755); err == nil {
+			_ = os.WriteFile(statsFile, raw, 0o644)
+		}
+	}
+}
+
+func bumpIncoming() {
+	loadStats()
+	msgIncoming.Add(1)
+	statsMu.Lock()
+	saveStatsLocked()
+	statsMu.Unlock()
+}
+
+func bumpOutgoing() {
+	loadStats()
+	msgOutgoing.Add(1)
+	statsMu.Lock()
+	saveStatsLocked()
+	statsMu.Unlock()
+}
+
+func loadBlocked() {
+	blockedMu.Lock()
+	defer blockedMu.Unlock()
+	if blockedLoaded {
+		return
+	}
+	blockedLoaded = true
+	raw, err := os.ReadFile(blockedFile)
+	if err != nil {
+		return
+	}
+	var ids []int64
+	if err := json.Unmarshal(raw, &ids); err == nil {
+		for _, id := range ids {
+			blockedSet[id] = struct{}{}
+		}
+	}
+}
+
+func saveBlockedLocked() {
+	ids := make([]int64, 0, len(blockedSet))
+	for id := range blockedSet {
+		ids = append(ids, id)
+	}
+	if raw, err := json.Marshal(ids); err == nil {
+		if err := os.MkdirAll(filepath.Dir(blockedFile), 0o755); err == nil {
+			_ = os.WriteFile(blockedFile, raw, 0o644)
+		}
+	}
+}
+
+func markBlockedUser(id int64) {
+	loadBlocked()
+	blockedMu.Lock()
+	blockedSet[id] = struct{}{}
+	saveBlockedLocked()
+	blockedMu.Unlock()
+}
+
+func isBlockedUser(id int64) bool {
+	loadBlocked()
+	blockedMu.Lock()
+	defer blockedMu.Unlock()
+	_, ok := blockedSet[id]
+	return ok
+}
+
+// adminStatsScreen renders the Statistics panel from real values.
+func adminStatsScreen(botUname string) []styling.StyledTextOption {
+	loadStats()
+	in := msgIncoming.Load()
+	out := msgOutgoing.Load()
+
+	userFileMutex.Lock()
+	if verifiedUsers == nil {
+		initVerifiedUsers()
+	}
+	allUsers := len(verifiedUsers)
+	userFileMutex.Unlock()
+
+	loadBlocked()
+	blockedMu.Lock()
+	blockedCount := len(blockedSet)
+	blockedMu.Unlock()
+
+	return []styling.StyledTextOption{
+		styling.Bold(fmt.Sprintf("Statistics for @%s:\n\nUsers:\n\nAll users: %s\nBlocked the bot: %s\n\nMessages:\n\nAll messages: %s\nIncoming: %s\nOutgoing: %s",
+			botUname, formatNumber(int64(allUsers)), formatNumber(int64(blockedCount)),
+			formatNumber(in+out), formatNumber(in), formatNumber(out))),
+	}
+}
+
+// ---------------- end admin panel ----------------
 
 var (
 	ubPeersMu sync.Mutex
