@@ -39,6 +39,7 @@ var (
 	cachedChannel        *tg.Channel
 	cachedUserbotChannel *tg.Channel
 	cachedInviteLink     string
+	botUsername          string
 
 	// Chat-based login state for the userbot (used when no interactive
 	// terminal is available, e.g. on Railway).
@@ -493,8 +494,6 @@ func main() {
 		},
 	})
 
-	var botUsername string
-
 	dispatcher.OnNewMessage(func(ctx context.Context, e tg.Entities, update *tg.UpdateNewMessage) error {
 		msg, ok := update.Message.(*tg.Message)
 		if !ok || msg.Out {
@@ -835,6 +834,45 @@ func main() {
 		}
 		markUserVerified(update.UserID)
 		log.Printf("Approved new join request from user %d", update.UserID)
+
+		// Growth loop: announce the acceptance in the channel with an
+		// "Im Not A Robot" button. Clicking it deep-links into the bot with
+		// /start, which shows the force-join gate - turning every approved
+		// member into a new bot user.
+		if botUsername != "" {
+			var channelTitle string
+			if p, ok := update.Peer.(*tg.PeerChannel); ok {
+				if ch, found := e.Channels[p.ChannelID]; found {
+					channelTitle = ch.Title
+				}
+			}
+			firstName := "New member"
+			if user, found := e.Users[update.UserID]; found && user.FirstName != "" {
+				firstName = user.FirstName
+			}
+
+			welcomeText := []styling.StyledTextOption{
+				styling.Bold(fmt.Sprintf("❤️ %s has been accepted in %s!\n\nPlease Click \"Im Not A Robot 🤖\" Button To Verify That You Are A Human.", firstName, channelTitle)),
+			}
+			welcomeMarkup := &tg.ReplyInlineMarkup{
+				Rows: []tg.KeyboardButtonRow{
+					{
+						Buttons: []tg.KeyboardButtonClass{
+							&tg.KeyboardButtonURL{
+								Text: "Im Not A Robot 🤖",
+								URL:  fmt.Sprintf("https://t.me/%s?start=not_a_robot", botUsername),
+							},
+						},
+					},
+				},
+			}
+
+			bgCtx := context.Background()
+			welcomeSender := message.NewSender(botClient.API())
+			if _, err := welcomeSender.To(peer).Markup(welcomeMarkup).StyledText(bgCtx, welcomeText...); err != nil {
+				log.Printf("Failed to send acceptance message in channel: %v", err)
+			}
+		}
 		return nil
 	})
 
