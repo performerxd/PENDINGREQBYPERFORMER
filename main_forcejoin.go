@@ -933,6 +933,17 @@ func main() {
 		return nil
 	})
 	
+	// Auto-approve pending channel join requests every 10 seconds. Bots
+	// cannot reliably receive join-request updates across API layers, so we
+	// poll the invite importers list instead; this also sweeps up requests
+	// that arrived while the bot was offline.
+	go func() {
+		for {
+			time.Sleep(10 * time.Second)
+			autoApproveJoinRequests()
+		}
+	}()
+
 	log.Println("Both clients are running. Press Ctrl+C to stop.")
 
 	if err := g.Wait(); err != nil {
@@ -999,6 +1010,55 @@ func verifyUserMembership(ctx context.Context, e tg.Entities, userID int64) {
 		styling.Bold("❌ You are not a member of our channel yet.\n\nPlease join first, then click verify again."),
 	}
 	_, _ = sender.To(inputPeer).StyledText(bgCtx, text...)
+}
+
+// autoApproveJoinRequests approves every pending join request in the target
+// channel and marks the approved users as verified. It is called periodically
+// from a background goroutine and is a no-op while the bot is not connected.
+func autoApproveJoinRequests() {
+	if botClient == nil {
+		return
+	}
+
+	bgCtx := context.Background()
+
+	c := findChannelFor(bgCtx, botClient.API())
+	if c == nil {
+		return
+	}
+	peer := &tg.InputPeerChannel{ChannelID: c.ID, AccessHash: c.AccessHash}
+
+	result, err := botClient.API().MessagesGetChatInviteImporters(bgCtx, &tg.MessagesGetChatInviteImportersRequest{
+		Peer:      peer,
+		Requested: true,
+		Limit:     200,
+	})
+	if err != nil {
+		// Expected while not connected or if the bot lacks invite rights;
+		// /approveall reports this error explicitly when run manually.
+		return
+	}
+
+	hashes := make(map[int64]int64)
+	for _, u := range result.Users {
+		if us, ok := u.(*tg.User); ok {
+			hashes[us.ID] = us.AccessHash
+		}
+	}
+
+	for _, req := range result.Importers {
+		_, err := botClient.API().MessagesHideChatJoinRequest(bgCtx, &tg.MessagesHideChatJoinRequestRequest{
+			Peer:     peer,
+			UserID:   &tg.InputUser{UserID: req.UserID, AccessHash: hashes[req.UserID]},
+			Approved: true,
+		})
+		if err != nil {
+			log.Printf("Auto-approve failed for user %d: %v", req.UserID, err)
+			continue
+		}
+		markUserVerified(req.UserID)
+		log.Printf("Auto-approved join request from user %d", req.UserID)
+	}
 }
 
 func runBroadcast(adminID int64, msgID int) {
