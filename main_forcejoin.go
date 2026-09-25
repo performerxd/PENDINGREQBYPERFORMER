@@ -605,49 +605,38 @@ func main() {
 				return err
 			}
 
-			var chatPeer tg.InputPeerClass
+			var channelID int64
+			var botChannel tg.InputChannelClass
 			switch p := msg.PeerID.(type) {
 			case *tg.PeerChannel:
+				channelID = p.ChannelID
 				if ch, found := e.Channels[p.ChannelID]; found {
-					chatPeer = ch.AsInputPeer()
+					botChannel = &tg.InputChannel{ChannelID: p.ChannelID, AccessHash: ch.AccessHash}
 				} else {
-					chatPeer = &tg.InputPeerChannel{ChannelID: p.ChannelID}
+					botChannel = &tg.InputChannel{ChannelID: p.ChannelID}
 				}
-			case *tg.PeerChat:
-				chatPeer = &tg.InputPeerChat{ChatID: p.ChatID}
 			}
-			if chatPeer == nil {
+			if botChannel == nil {
 				text := []styling.StyledTextOption{
-					styling.Bold("Could not resolve this chat for approval."),
+					styling.Bold("Join requests are only supported in channels/supergroups."),
 				}
 				_, err := sender.Answer(e, update).StyledText(ctx, text...)
 				return err
 			}
 
-			api, listPeer, listErr := resolveJoinRequestLister(ctx, msg.PeerID)
-			if listErr != nil {
+			approved, failed, aerr := runApproveAllForChannel(ctx, botChannel, channelID)
+			if aerr != nil {
 				text := []styling.StyledTextOption{
-					styling.Bold(listErr.Error()),
+					styling.Bold("❌ " + aerr.Error()),
 				}
 				_, _ = sender.Answer(e, update).StyledText(ctx, text...)
 				return nil
 			}
-
-			importers, hashes, err := fetchPendingJoinRequestersWith(ctx, api, listPeer)
-			if err != nil {
-				text := []styling.StyledTextOption{
-					styling.Bold(fmt.Sprintf("Failed to list join requests: %v\n\nMake sure the listing account is an admin with invite rights in this chat.", err)),
-				}
-				_, _ = sender.Answer(e, update).StyledText(ctx, text...)
-				return nil
-			}
-
-			approved, failed := approveJoiners(ctx, api, listPeer, importers, hashes)
 
 			text := []styling.StyledTextOption{
 				styling.Bold(fmt.Sprintf("✅ Approve All Complete 🟢\n\nApproved: %d\nFailed: %d", approved, failed)),
 			}
-			_, err = sender.Answer(e, update).StyledText(ctx, text...)
+			_, err := sender.Answer(e, update).StyledText(ctx, text...)
 			return err
 
 		} else if strings.HasPrefix(msg.Message, "/stats") {
@@ -775,45 +764,67 @@ func main() {
 
 		sender := message.NewSender(botClient.API())
 
-		var chatPeer tg.InputPeerClass
-		switch p := msg.PeerID.(type) {
-		case *tg.PeerChannel:
-			if ch, found := e.Channels[p.ChannelID]; found {
-				chatPeer = ch.AsInputPeer()
-			} else {
-				chatPeer = &tg.InputPeerChannel{ChannelID: p.ChannelID}
-			}
-		case *tg.PeerChat:
-			chatPeer = &tg.InputPeerChat{ChatID: p.ChatID}
-		}
-		if chatPeer == nil {
+		p, ok := msg.PeerID.(*tg.PeerChannel)
+		if !ok {
 			return nil
 		}
+		var botChannel tg.InputChannelClass
+		if ch, found := e.Channels[p.ChannelID]; found {
+			botChannel = &tg.InputChannel{ChannelID: p.ChannelID, AccessHash: ch.AccessHash}
+		} else {
+			botChannel = &tg.InputChannel{ChannelID: p.ChannelID}
+		}
 
-		api, listPeer, listErr := resolveJoinRequestLister(ctx, msg.PeerID)
-		if listErr != nil {
+		approved, failed, aerr := runApproveAllForChannel(ctx, botChannel, p.ChannelID)
+		if aerr != nil {
 			text := []styling.StyledTextOption{
-				styling.Bold(listErr.Error()),
+				styling.Bold("❌ " + aerr.Error()),
 			}
-			_, _ = sender.To(chatPeer).StyledText(ctx, text...)
+			_, _ = sender.To(&tg.InputPeerChannel{ChannelID: p.ChannelID}).StyledText(ctx, text...)
 			return nil
 		}
-
-		importers, hashes, err := fetchPendingJoinRequestersWith(ctx, api, listPeer)
-		if err != nil {
-			text := []styling.StyledTextOption{
-				styling.Bold(fmt.Sprintf("Failed to list join requests: %v\n\nMake sure the listing account is an admin with invite rights in this chat.", err)),
-			}
-			_, _ = sender.To(chatPeer).StyledText(ctx, text...)
-			return nil
-		}
-
-		approved, failed := approveJoiners(ctx, api, listPeer, importers, hashes)
 
 		text := []styling.StyledTextOption{
 			styling.Bold(fmt.Sprintf("✅ Approve All Complete 🟢\n\nApproved: %d\nFailed: %d", approved, failed)),
 		}
-		_, _ = sender.To(chatPeer).StyledText(ctx, text...)
+		_, _ = sender.To(&tg.InputPeerChannel{ChannelID: p.ChannelID}).StyledText(ctx, text...)
+		return nil
+	})
+
+	// New upcoming join requests: Telegram sends updateBotChatInviteRequester
+	// to the bot, and messages.hideChatJoinRequest is bot-allowed, so the bot
+	// approves brand-new requests instantly - no userbot needed. Only the
+	// pending backlog purge (/approveall) goes through the userbot.
+	dispatcher.OnBotChatInviteRequester(func(ctx context.Context, e tg.Entities, update *tg.UpdateBotChatInviteRequester) error {
+		user, found := e.Users[update.UserID]
+		if !found {
+			return nil
+		}
+
+		var peer tg.InputPeerClass
+		switch p := update.Peer.(type) {
+		case *tg.PeerChannel:
+			if ch, found := e.Channels[p.ChannelID]; found {
+				peer = ch.AsInputPeer()
+			} else {
+				peer = &tg.InputPeerChannel{ChannelID: p.ChannelID}
+			}
+		case *tg.PeerChat:
+			peer = &tg.InputPeerChat{ChatID: p.ChatID}
+		default:
+			return nil
+		}
+
+		if _, err := botClient.API().MessagesHideChatJoinRequest(ctx, &tg.MessagesHideChatJoinRequestRequest{
+			Peer:     peer,
+			UserID:   &tg.InputUser{UserID: user.ID, AccessHash: user.AccessHash},
+			Approved: true,
+		}); err != nil {
+			log.Printf("Failed to approve new join request from user %d: %v", update.UserID, err)
+			return nil
+		}
+		markUserVerified(update.UserID)
+		log.Printf("Approved new join request from user %d", update.UserID)
 		return nil
 	})
 
@@ -990,17 +1001,9 @@ func main() {
 		return nil
 	})
 	
-	// Auto-approve pending channel join requests every 10 seconds. Bots
-	// cannot reliably receive join-request updates across API layers, so we
-	// poll the invite importers list instead; this also sweeps up requests
-	// that arrived while the bot was offline.
-	go func() {
-		for {
-			time.Sleep(10 * time.Second)
-			autoApproveJoinRequests()
-		}
-	}()
-
+	// New join requests are approved instantly via the
+	// updateBotChatInviteRequester handler; pending backlogs are purged
+	// on demand with /approveall (userbot-assisted).
 	log.Println("Both clients are running. Press Ctrl+C to stop.")
 
 	if err := g.Wait(); err != nil {
@@ -1123,44 +1126,21 @@ var (
 	ubPeersAt time.Time
 )
 
-// userbotPeerFor returns the userbot-side InputPeer for a chat ID, refreshing
-// the userbot's dialog cache (1 minute TTL) when needed. Access hashes are
+// userbotLookupChannel returns the userbot-side InputPeer for a chat ID,
+// refreshing the userbot's dialog cache when needed. Access hashes are
 // session-specific, so the userbot must use peers resolved with its own
-// credentials.
-func userbotPeerFor(ctx context.Context, id int64) tg.InputPeerClass {
+// credentials. Pass force=true to bypass the 1-minute cache (needed right
+// after the userbot was added to a new channel).
+func userbotLookupChannel(ctx context.Context, id int64, force bool) tg.InputPeerClass {
 	ubPeersMu.Lock()
 	defer ubPeersMu.Unlock()
-	if ubPeers == nil || time.Since(ubPeersAt) > time.Minute {
+	if force || ubPeers == nil || time.Since(ubPeersAt) > time.Minute {
 		if !refreshUserbotPeers(ctx) {
 			return nil
 		}
 		ubPeersAt = time.Now()
 	}
 	return ubPeers[id]
-}
-
-// userbotChannelPeers returns cached InputPeers for channels the userbot
-// account participates in (up to limit).
-func userbotChannelPeers(ctx context.Context, limit int) []tg.InputPeerClass {
-	ubPeersMu.Lock()
-	defer ubPeersMu.Unlock()
-	if ubPeers == nil || time.Since(ubPeersAt) > time.Minute {
-		if !refreshUserbotPeers(ctx) {
-			return nil
-		}
-		ubPeersAt = time.Now()
-	}
-	out := make([]tg.InputPeerClass, 0, limit)
-	for _, p := range ubPeers {
-		if _, isChannel := p.(*tg.InputPeerChannel); !isChannel {
-			continue
-		}
-		out = append(out, p)
-		if len(out) >= limit {
-			break
-		}
-	}
-	return out
 }
 
 func refreshUserbotPeers(ctx context.Context) bool {
@@ -1197,29 +1177,85 @@ func refreshUserbotPeers(ctx context.Context) bool {
 	return true
 }
 
-// resolveJoinRequestLister returns the client+peer that can list pending
-// join requests for a chat. Bots cannot call messages.getChatInviteImporters
-// (BOT_METHOD_INVALID), so the userbot account does the listing.
-func resolveJoinRequestLister(ctx context.Context, peerID tg.PeerClass) (*tg.Client, tg.InputPeerClass, error) {
+// runApproveAllForChannel purges every pending join request in a channel.
+// Bots cannot list join requests (BOT_METHOD_INVALID), so the bot pulls its
+// companion userbot in: it adds the userbot to the channel, grants it admin
+// rights with "Invite Users", the userbot lists and approves everything, and
+// finally leaves the channel again. Brand-new requests don't need this -
+// the bot approves those directly from updateBotChatInviteRequester.
+func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClass, channelID int64) (int, int, error) {
 	if userbotClient == nil || userbotUser == nil {
-		return nil, nil, fmt.Errorf("The userbot is not logged in yet, so pending join requests cannot be listed. Wait for the login to finish and try again.")
+		return 0, 0, fmt.Errorf("the userbot is not logged in yet - wait for the login to finish and run /approveall again")
+	}
+	botAPI := botClient.API()
+
+	// Resolve the userbot user with the bot's session (access hashes are
+	// session-specific).
+	res, err := botAPI.ContactsResolveUsername(ctx, userbotUser.Username)
+	if err != nil {
+		return 0, 0, fmt.Errorf("resolve @%s: %w", userbotUser.Username, err)
+	}
+	var ubUser *tg.User
+	for _, u := range res.Users {
+		if us, ok := u.(*tg.User); ok && us.ID == userbotUser.ID {
+			ubUser = us
+		}
+	}
+	if ubUser == nil {
+		return 0, 0, fmt.Errorf("could not resolve @%s", userbotUser.Username)
+	}
+	ubInput := &tg.InputUser{UserID: ubUser.ID, AccessHash: ubUser.AccessHash}
+
+	// Make sure the userbot is in the channel, then grant it admin rights
+	// with "Invite Users" so it can list the pending queue.
+	if _, err := botAPI.ChannelsInviteToChannel(ctx, &tg.ChannelsInviteToChannelRequest{
+		Channel: botChannel,
+		Users:   []tg.InputUserClass{ubInput},
+	}); err != nil {
+		if !strings.Contains(err.Error(), "USER_ALREADY_PARTICIPANT") {
+			return 0, 0, fmt.Errorf("add @%s to the channel: %w", userbotUser.Username, err)
+		}
+	}
+	time.Sleep(2 * time.Second)
+	if _, err := botAPI.ChannelsEditAdmin(ctx, &tg.ChannelsEditAdminRequest{
+		Channel:     botChannel,
+		UserID:      ubInput,
+		AdminRights: tg.ChatAdminRights{InviteUsers: true},
+	}); err != nil {
+		// Non-fatal: if the userbot account already holds the rights (e.g.
+		// it is the channel owner), listing works anyway.
+		log.Printf("Promote @%s failed (continuing): %v", userbotUser.Username, err)
 	}
 
-	var id int64
-	switch p := peerID.(type) {
-	case *tg.PeerChannel:
-		id = p.ChannelID
-	case *tg.PeerChat:
-		id = p.ChatID
-	default:
-		return nil, nil, fmt.Errorf("This chat does not support join requests.")
+	// Give the userbot's session a moment to see the new channel, forcing a
+	// dialog refresh on every attempt.
+	var ubPeer tg.InputPeerClass
+	for attempt := 0; attempt < 6; attempt++ {
+		time.Sleep(2 * time.Second)
+		if p := userbotLookupChannel(ctx, channelID, true); p != nil {
+			ubPeer = p
+			break
+		}
+	}
+	if ubPeer == nil {
+		return 0, 0, fmt.Errorf("@%s joined but its session cannot see the channel yet - run /approveall again in a moment", userbotUser.Username)
 	}
 
-	peer := userbotPeerFor(ctx, id)
-	if peer == nil {
-		return nil, nil, fmt.Errorf("The userbot account (@%s) cannot see this chat. Add it to the channel/group as admin with invite rights, then run /approveall again.", userbotUser.Username)
+	importers, hashes, err := fetchPendingJoinRequestersWith(ctx, userbotClient.API(), ubPeer)
+	if err != nil {
+		return 0, 0, fmt.Errorf("list join requests: %w\nMake sure @%s has admin rights with 'Invite Users' in this channel", err, userbotUser.Username)
 	}
-	return userbotClient.API(), peer, nil
+	approved, failed := approveJoiners(ctx, userbotClient.API(), ubPeer, importers, hashes)
+
+	// Clean up: the userbot leaves the channel again (channel owners cannot
+	// leave - ignore that error).
+	if pc, ok := ubPeer.(*tg.InputPeerChannel); ok {
+		if _, lerr := userbotClient.API().ChannelsLeaveChannel(ctx, &tg.InputChannel{ChannelID: pc.ChannelID, AccessHash: pc.AccessHash}); lerr != nil {
+			log.Printf("@%s could not leave the channel: %v", userbotUser.Username, lerr)
+		}
+	}
+
+	return approved, failed, nil
 }
 
 // approveJoiners approves every listed join requester via the given client.
@@ -1280,80 +1316,6 @@ func fetchPendingJoinRequestersWith(ctx context.Context, api *tg.Client, peer tg
 		}
 	}
 	return all, hashes, nil
-}
-
-// logSweepErr logs auto-sweeper failures at most once per unique message
-// per 10 minutes, so root causes are visible without spamming the logs.
-var (
-	sweepErrMu     sync.Mutex
-	lastSweepErr   string
-	lastSweepErrAt time.Time
-)
-
-func logSweepErr(err error) {
-	sweepErrMu.Lock()
-	defer sweepErrMu.Unlock()
-	msg := err.Error()
-	now := time.Now()
-	if msg == lastSweepErr && now.Sub(lastSweepErrAt) < 10*time.Minute {
-		return
-	}
-	lastSweepErr = msg
-	lastSweepErrAt = now
-	log.Printf("Join-request auto-approve: %v", err)
-}
-
-// autoApproveJoinRequests approves every pending join request in the target
-// channel and in every tracked chat, marking approved users as verified. It
-// runs periodically from a background goroutine and is a no-op while the bot
-// is not connected.
-func autoApproveJoinRequests() {
-	if botClient == nil {
-		return
-	}
-
-	bgCtx := context.Background()
-
-	// Bots cannot call messages.getChatInviteImporters (BOT_METHOD_INVALID),
-	// so the userbot does the listing whenever it is logged in. It sweeps
-	// every channel its own account participates in - which covers any chat
-	// where the owner's account holds admin/invite rights.
-	if userbotClient != nil && userbotUser != nil {
-		for _, peer := range userbotChannelPeers(bgCtx, 10) {
-			importers, hashes, err := fetchPendingJoinRequestersWith(bgCtx, userbotClient.API(), peer)
-			if err != nil {
-				continue // userbot lacks admin/invite rights in that chat
-			}
-			if approved, _ := approveJoiners(bgCtx, userbotClient.API(), peer, importers, hashes); approved > 0 {
-				log.Printf("Auto-approved %d join request(s) in a channel", approved)
-			}
-		}
-		return
-	}
-
-	// Fallback when no userbot is available: try the bot directly.
-	peers := make([]tg.InputPeerClass, 0, 4)
-	if c := findChannelFor(bgCtx, botClient.API()); c != nil {
-		peers = append(peers, &tg.InputPeerChannel{ChannelID: c.ID, AccessHash: c.AccessHash})
-	}
-	trackMu.Lock()
-	for _, p := range trackedChats {
-		peers = append(peers, p)
-	}
-	trackMu.Unlock()
-
-	for _, peer := range peers {
-		importers, hashes, err := fetchPendingJoinRequestersWith(bgCtx, botClient.API(), peer)
-		if err != nil {
-			// Expected while not connected or if the bot lacks invite
-			// rights; log rate-limited so the root cause is visible.
-			logSweepErr(err)
-			continue
-		}
-		if approved, _ := approveJoiners(bgCtx, botClient.API(), peer, importers, hashes); approved > 0 {
-			log.Printf("Auto-approved %d join request(s) in a chat", approved)
-		}
-	}
 }
 
 func runBroadcast(adminID int64, msgID int) {
