@@ -1919,7 +1919,7 @@ func collectGroups(ctx context.Context) []groupInfo {
 			if !isAdminChat {
 				continue
 			}
-			out = append(out, groupInfo{ID: id, Type: "group", Title: row.Title, Members: participants.ParticipantsCount})
+			out = append(out, groupInfo{ID: id, Type: "group", Title: row.Title, Members: len(participants.Participants)})
 		}
 	}
 
