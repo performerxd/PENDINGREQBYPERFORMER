@@ -75,7 +75,7 @@ var translations = map[string]map[string]string{
 		"start_verified":     "Hey %s 👋,\n\nWhat can this bot do?\n\n🤖 I automatically approve new member join requests for channels & groups. Add me as an admin with \"Invite Users via Link\" permission and I will handle the rest!\n\n⚡️ /approveall - approve all pending requests\n\n👨‍💻 Made by PERFORMERXD",
 		"start_unverified":   "Hey %s 👋,\n\nWhat can this bot do?\n\n🤖 I automatically approve new member join requests for channels & groups.\n\n📢 You must join our support channel first to use this bot. Join now and verify your membership!",
 		"accepted_dm":        "❤️ %s has been accepted in %s!\n\nPlease Click \"Im Not A Robot 🤖\" Button To Verify That You Are A Human.",
-		"usage_guide":        "Usage Guide 📖\n\n① Join our private channel\n┆\n② Verify your membership\n┆\n③ Use /broadcast to send messages\n┆\n④ Use /approveall in groups",
+		"help_menu":          "Help Menu 📖\n\n/approveall - Approve all pending join requests\n/broadcast - Send a message to all your users\n/language - Change your language\n\n⚠️ Note: For /approveall to work in a channel, first add the approver (userbot) as an admin of that channel with the 'Invite Users' permission.",
 		"verify_complete":    "✅ Verification Complete!\n\nYou are now a verified member. Use /start to access all features.",
 		"verify_not_member":  "❌ You are not a member of our channel yet.\n\nPlease join first, then click verify again.",
 		"approveall_result":  "✅ Approve All Complete 🟢\n\nApproved: %d\nFailed: %d",
@@ -88,7 +88,7 @@ var translations = map[string]map[string]string{
 		"start_verified":     "नमस्ते %s 👋,\n\nयह बॉट क्या कर सकता है?\n\n🤖 मैं चैनल और ग्रुप की नई सदस्यता रिक्वेस्ट अपने आप अप्रूव करता हूँ। मुझे \"Invite Users via Link\" परमिशन के साथ एडमिन बनाएं और बाकी मैं संभाल लूंगा!\n\n⚡️ /approveall - सभी पेंडिंग रिक्वेस्ट अप्रूव करें\n\n👨‍💻 Made by PERFORMERXD",
 		"start_unverified":   "नमस्ते %s 👋,\n\nयह बॉट क्या कर सकता है?\n\n🤖 मैं चैनल और ग्रुप की नई सदस्यता रिक्वेस्ट अपने आप अप्रूव करता हूँ।\n\n📢 इस बॉट का उपयोग करने के लिए पहले हमारे सपोर्ट चैनल को ज्वाइन करें। अभी ज्वाइन करें और मेंबरशिप वेरीफाई करें!",
 		"accepted_dm":        "❤️ %s को %s में शामिल कर लिया गया!\n\nकृपया \"Im Not A Robot 🤖\" बटन दबाएं और साबित करें कि आप इंसान हैं।",
-		"usage_guide":        "उपयोग गाइड 📖\n\n① हमारे प्राइवेट चैनल को ज्वाइन करें\n┆\n② मेंबरशिप वेरीफाई करें\n┆\n③ /broadcast से सभी को मैसेज भेजें\n┆\n④ ग्रुप/चैनल में /approveall का उपयोग करें",
+		"help_menu":          "हेल्प मेनू 📖\n\n/approveall - सभी पेंडिंग ज्वाइन रिक्वेस्ट अप्रूव करें\n/broadcast - अपने सभी यूज़र्स को मैसेज भेजें\n/language - अपनी भाषा बदलें\n\n⚠️ नोट: चैनल में /approveall काम कराने के लिए पहले अप्रूवर (userbot) को उस चैनल का एडमिन 'Invite Users' परमिशन के साथ बनाएं।",
 		"verify_complete":    "✅ वेरीफिकेशन पूरा हुआ!\n\nअब आप वेरीफाइड सदस्य हैं। सभी फीचर्स के लिए /start दबाएं।",
 		"verify_not_member":  "❌ आप अभी हमारे चैनल के सदस्य नहीं हैं।\n\nकृपया पहले ज्वाइन करें, फिर दोबारा वेरीफाई दबाएं।",
 		"approveall_result":  "✅ सभी रिक्वेस्ट अप्रूव हो गईं 🟢\n\nअप्रूव: %d\nफेल: %d",
@@ -101,7 +101,7 @@ var translations = map[string]map[string]string{
 		"start_verified":     "مرحباً %s 👋،\n\nماذا يمكن لهذا البوت أن يفعل؟\n\n🤖 أوافق تلقائياً على طلبات الانضمام الجديدة للقنوات والمجموعات. أضفني كمسؤول بصلاحية \"Invite Users via Link\" وسأتولى الباقي!\n\n⚡️ /approveall - الموافقة على جميع الطلبات المعلقة\n\n👨‍💻 Made by PERFORMERXD",
 		"start_unverified":   "مرحباً %s 👋،\n\nماذا يمكن لهذا البوت أن يفعل؟\n\n🤖 أوافق تلقائياً على طلبات الانضمام الجديدة للقنوات والمجموعات.\n\n📢 يجب عليك الانضمام إلى قناة الدعم أولاً لاستخدام هذا البوت. انضم الآن وتحقق من عضويتك!",
 		"accepted_dm":        "❤️ تم قبول %s في %s!\n\nيرجى الضغط على زر \"Im Not A Robot 🤖\" للتأكيد أنك إنسان.",
-		"usage_guide":        "دليل الاستخدام 📖\n\n① انضم إلى قناتنا الخاصة\n┆\n② تحقق من عضويتك\n┆\n③ استخدم /broadcast للإرسال للجميع\n┆\n④ استخدم /approveall في المجموعات",
+		"help_menu":          "قائمة المساعدة 📖\n\n/approveall - الموافقة على جميع طلبات الانضمام المعلقة\n/broadcast - إرسال رسالة إلى جميع مستخدميك\n/language - تغيير لغتك\n\n⚠️ ملاحظة: لكي يعمل /approveall في القناة، أضف المعتمد (userbot) أولاً كمشرف للقناة بصلاحية 'Invite Users'.",
 		"verify_complete":    "✅ اكتمل التحقق!\n\nأنت الآن عضو موثّق. اضغط /start للوصول إلى جميع الميزات.",
 		"verify_not_member":  "❌ أنت لست عضواً في قناتنا بعد.\n\nيرجى الانضمام أولاً ثم الضغط على تحقق مرة أخرى.",
 		"approveall_result":  "✅ تمت الموافقة على الجميع 🟢\n\nتمت الموافقة: %d\nفشل: %d",
@@ -114,7 +114,7 @@ var translations = map[string]map[string]string{
 		"start_verified":     "Hola %s 👋,\n\n¿Qué puede hacer este bot?\n\n🤖 Apruebo automáticamente las nuevas solicitudes de ingreso a canales y grupos. ¡Agrégame como administrador con el permiso \"Invite Users via Link\" y me encargo del resto!\n\n⚡️ /approveall - aprobar todas las solicitudes pendientes\n\n👨‍💻 Made by PERFORMERXD",
 		"start_unverified":   "Hola %s 👋,\n\n¿Qué puede hacer este bot?\n\n🤖 Apruebo automáticamente las nuevas solicitudes de ingreso a canales y grupos.\n\n📢 Debes unirte a nuestro canal de soporte primero para usar este bot. ¡Únete ahora y verifica tu membresía!",
 		"accepted_dm":        "❤️ ¡%s ha sido aceptado en %s!\n\nPor favor pulsa el botón \"Im Not A Robot 🤖\" para verificar que eres humano.",
-		"usage_guide":        "Guía de uso 📖\n\n① Únete a nuestro canal privado\n┆\n② Verifica tu membresía\n┆\n③ Usa /broadcast para enviar mensajes\n┆\n④ Usa /approveall en grupos",
+		"help_menu":          "Menú de ayuda 📖\n\n/approveall - Aprobar todas las solicitudes pendientes\n/broadcast - Enviar un mensaje a todos tus usuarios\n/language - Cambiar tu idioma\n\n⚠️ Nota: Para que /approveall funcione en un canal, primero añade el aprobador (userbot) como admin de ese canal con el permiso 'Invite Users'.",
 		"verify_complete":    "✅ ¡Verificación completa!\n\nYa eres miembro verificado. Usa /start para acceder a todas las funciones.",
 		"verify_not_member":  "❌ Aún no eres miembro de nuestro canal.\n\nÚnete primero y pulsa verificar de nuevo.",
 		"approveall_result":  "✅ Todas las solicitudes aprobadas 🟢\n\nAprobadas: %d\nFallidas: %d",
@@ -127,7 +127,7 @@ var translations = map[string]map[string]string{
 		"start_verified":     "Привет %s 👋,\n\nЧто умеет этот бот?\n\n🤖 Я автоматически одобряю новые заявки на вступление в каналы и группы. Добавьте меня админом с правом \"Invite Users via Link\", и я всё сделаю сам!\n\n⚡️ /approveall - одобрить все заявки\n\n👨‍💻 Made by PERFORMERXD",
 		"start_unverified":   "Привет %s 👋,\n\nЧто умеет этот бот?\n\n🤖 Я автоматически одобряю новые заявки на вступление в каналы и группы.\n\n📢 Сначала вступите в наш канал поддержки, чтобы пользоваться ботом. Вступайте и подтвердите участие!",
 		"accepted_dm":        "❤️ %s принят в %s!\n\nНажмите кнопку \"Im Not A Robot 🤖\", чтобы подтвердить, что вы человек.",
-		"usage_guide":        "Руководство 📖\n\n① Вступите в наш приватный канал\n┆\n② Подтвердите участие\n┆\n③ Используйте /broadcast для рассылки\n┆\n④ Используйте /approveall в группах",
+		"help_menu":          "Меню помощи 📖\n\n/approveall - Одобрить все ожидающие заявки\n/broadcast - Отправить сообщение всем пользователям\n/language - Сменить язык\n\n⚠️ Внимание: чтобы /approveall работал в канале, сначала сделайте одобряющего (userbot) админом канала с правом 'Invite Users'.",
 		"verify_complete":    "✅ Проверка завершена!\n\nВы подтверждённый участник. Используйте /start для доступа ко всем функциям.",
 		"verify_not_member":  "❌ Вы ещё не участник нашего канала.\n\nСначала вступите, затем нажмите проверить снова.",
 		"approveall_result":  "✅ Все заявки одобрены 🟢\n\nОдобрено: %d\nОшибок: %d",
@@ -140,7 +140,7 @@ var translations = map[string]map[string]string{
 		"start_verified":     "Olá %s 👋,\n\nO que este bot pode fazer?\n\n🤖 Eu aprove automaticamente as novas solicitações de entrada em canais e grupos. Adicione-me como admin com a permissão \"Invite Users via Link\" e eu cuidarei do resto!\n\n⚡️ /approveall - aprovar todas as solicitações pendentes\n\n👨‍💻 Made by PERFORMERXD",
 		"start_unverified":   "Olá %s 👋,\n\nO que este bot pode fazer?\n\n🤖 Eu aprove automaticamente as novas solicitações de entrada em canais e grupos.\n\n📢 Você precisa entrar no nosso canal de suporte primeiro para usar este bot. Entre agora e verifique sua membresia!",
 		"accepted_dm":        "❤️ %s foi aceito em %s!\n\nPor favor clique no botão \"Im Not A Robot 🤖\" para provar que você é humano.",
-		"usage_guide":        "Guia de uso 📖\n\n① Entre no nosso canal privado\n┆\n② Verifique sua membresia\n┆\n③ Use /broadcast para enviar mensagens\n┆\n④ Use /approveall em grupos",
+		"help_menu":          "Menu de ajuda 📖\n\n/approveall - Aprovar todas as solicitações pendentes\n/broadcast - Enviar mensagem para todos os seus usuários\n/language - Mudar seu idioma\n\n⚠️ Nota: Para o /approveall funcionar em um canal, primeiro adicione o aprovador (userbot) como admin do canal com a permissão 'Invite Users'.",
 		"verify_complete":    "✅ Verificação concluída!\n\nAgora você é um membro verificado. Use /start para acessar todos os recursos.",
 		"verify_not_member":  "❌ Você ainda não é membro do nosso canal.\n\nEntre primeiro e clique em verificar novamente.",
 		"approveall_result":  "✅ Todas as solicitações aprovadas 🟢\n\nAprovadas: %d\nFalharam: %d",
@@ -153,7 +153,7 @@ var translations = map[string]map[string]string{
 		"start_verified":     "Hai %s 👋,\n\nApa yang bisa bot ini lakukan?\n\n🤖 Saya menyetujui permintaan bergabung baru untuk channel & grup secara otomatis. Tambahkan saya sebagai admin dengan izin \"Invite Users via Link\" dan sisanya saya yang urus!\n\n⚡️ /approveall - setujui semua permintaan tertunda\n\n👨‍💻 Made by PERFORMERXD",
 		"start_unverified":   "Hai %s 👋,\n\nApa yang bisa bot ini lakukan?\n\n🤖 Saya menyetujui permintaan bergabung baru untuk channel & grup secara otomatis.\n\n📢 Anda harus bergabung dengan channel dukungan kami dulu untuk menggunakan bot ini. Gabung sekarang dan verifikasi keanggotaan Anda!",
 		"accepted_dm":        "❤️ %s telah diterima di %s!\n\nSilakan klik tombol \"Im Not A Robot 🤖\" untuk membuktikan bahwa Anda manusia.",
-		"usage_guide":        "Panduan 📖\n\n① Bergabung dengan channel privat kami\n┆\n② Verifikasi keanggotaan\n┆\n③ Gunakan /broadcast untuk mengirim pesan\n┆\n④ Gunakan /approveall di grup",
+		"help_menu":          "Menu Bantuan 📖\n\n/approveall - Setujui semua permintaan tertunda\n/broadcast - Kirim pesan ke semua pengguna Anda\n/language - Ubah bahasa Anda\n\n⚠️ Catatan: Agar /approveall bekerja di channel, pertama tambahkan penyetuju (userbot) sebagai admin channel dengan izin 'Invite Users'.",
 		"verify_complete":    "✅ Verifikasi selesai!\n\nAnda sekarang anggota terverifikasi. Gunakan /start untuk mengakses semua fitur.",
 		"verify_not_member":  "❌ Anda belum menjadi anggota channel kami.\n\nGabung dulu, lalu klik verifikasi lagi.",
 		"approveall_result":  "✅ Semua permintaan disetujui 🟢\n\nDisetujui: %d\nGagal: %d",
@@ -166,7 +166,7 @@ var translations = map[string]map[string]string{
 		"start_verified":     "Hallo %s 👋,\n\nWas kann dieser Bot?\n\n🤖 Ich genehmige neue Beitrittsanfragen für Kanäle & Gruppen automatisch. Füge mich als Admin mit der Berechtigung \"Invite Users via Link\" hinzu und ich kümmere mich um den Rest!\n\n⚡️ /approveall - alle ausstehenden Anfragen genehmigen\n\n👨‍💻 Made by PERFORMERXD",
 		"start_unverified":   "Hallo %s 👋,\n\nWas kann dieser Bot?\n\n🤖 Ich genehmige neue Beitrittsanfragen für Kanäle & Gruppen automatisch.\n\n📢 Du musst zuerst unserem Support-Kanal beitreten, um diesen Bot zu nutzen. Tritt jetzt bei und verifiziere deine Mitgliedschaft!",
 		"accepted_dm":        "❤️ %s wurde in %s aufgenommen!\n\nBitte klicke auf \"Im Not A Robot 🤖\", um zu bestätigen, dass du ein Mensch bist.",
-		"usage_guide":        "Anleitung 📖\n\n① Tritt unserem privaten Kanal bei\n┆\n② Verifiziere deine Mitgliedschaft\n┆\n③ Nutze /broadcast für Nachrichten\n┆\n④ Nutze /approveall in Gruppen",
+		"help_menu":          "Hilfsmenü 📖\n\n/approveall - Alle ausstehenden Beitrittsanfragen genehmigen\n/broadcast - Nachricht an alle deine Benutzer senden\n/language - Sprache ändern\n\n⚠️ Hinweis: Damit /approveall im Kanal funktioniert, füge zuerst den Genehmiger (Userbot) als Kanal-Admin mit der Berechtigung 'Invite Users' hinzu.",
 		"verify_complete":    "✅ Verifizierung abgeschlossen!\n\nDu bist jetzt verifiziertes Mitglied. Nutze /start für alle Funktionen.",
 		"verify_not_member":  "❌ Du bist noch kein Mitglied unseres Kanals.\n\ntritt zuerst bei und klicke dann erneut auf Verifizieren.",
 		"approveall_result":  "✅ Alle Anfragen genehmigt 🟢\n\nGenehmigt: %d\nFehlgeschlagen: %d",
@@ -312,8 +312,8 @@ func startScreen(ctx context.Context, userID int64, firstName string, verified b
 		m.Rows = append(m.Rows, tg.KeyboardButtonRow{
 			Buttons: []tg.KeyboardButtonClass{
 				&tg.KeyboardButtonCallback{
-					Text: "Usage Guide",
-					Data: []byte("usage_guide"),
+					Text: "Help Menu",
+					Data: []byte("help_menu"),
 				},
 			},
 		})
@@ -916,6 +916,36 @@ func main() {
 			_, err := sender.Answer(e, update).StyledText(ctx, text...)
 			return err
 
+		} else if strings.HasPrefix(msg.Message, "/help") {
+			text := []styling.StyledTextOption{
+				styling.Bold(t(peerUserID, "help_menu")),
+			}
+			markup := &tg.ReplyInlineMarkup{}
+			if link := joinURL(ctx); link != "" {
+				markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
+					Buttons: []tg.KeyboardButtonClass{
+						&tg.KeyboardButtonURL{
+							Text: "📢 Support Channel",
+							URL:  link,
+						},
+					},
+				})
+			}
+			markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
+				Buttons: []tg.KeyboardButtonClass{
+					&tg.KeyboardButtonCallback{
+						Text: "🌐 Language",
+						Data: []byte("language"),
+					},
+					&tg.KeyboardButtonCallback{
+						Text: "🏠 Main Menu",
+						Data: []byte("got_it"),
+					},
+				},
+			})
+			_, err := sender.Answer(e, update).Markup(markup).StyledText(ctx, text...)
+			return err
+
 		} else if strings.HasPrefix(msg.Message, "/stats") {
 			if peerUserID != 0 && isAdmin(peerUserID) {
 				userFileMutex.Lock()
@@ -1143,16 +1173,20 @@ func main() {
 			go verifyUserMembership(ctx, e, update.UserID)
 			return nil
 
-		} else if data == "usage_guide" {
+		} else if data == "help_menu" {
 			text = []styling.StyledTextOption{
-				styling.Bold(t(update.UserID, "usage_guide")),
+				styling.Bold(t(update.UserID, "help_menu")),
 			}
 			markup = &tg.ReplyInlineMarkup{
 				Rows: []tg.KeyboardButtonRow{
 					{
 						Buttons: []tg.KeyboardButtonClass{
 							&tg.KeyboardButtonCallback{
-								Text: "Got it",
+								Text: "🌐 Language",
+								Data: []byte("language"),
+							},
+							&tg.KeyboardButtonCallback{
+								Text: "🏠 Main Menu",
 								Data: []byte("got_it"),
 							},
 						},
