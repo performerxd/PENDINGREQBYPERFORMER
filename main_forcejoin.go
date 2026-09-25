@@ -487,6 +487,8 @@ func main() {
 			peerUserID = peer.UserID
 		}
 
+		trackChat(e, msg.PeerID)
+
 		// Feed login credentials to the pending userbot auth flow, if any.
 		if deliverAuthInput(msg.Message, peerUserID) {
 			sender := message.NewSender(botClient.API())
@@ -573,15 +575,6 @@ func main() {
 			return err
 
 		} else if strings.HasPrefix(msg.Message, "/approveall") {
-			if !isVerifiedMember(peerUserID) {
-				sender := message.NewSender(botClient.API())
-				text := []styling.StyledTextOption{
-					styling.Bold("You must join our channel and verify membership first."),
-				}
-				_, err := sender.Answer(e, update).StyledText(ctx, text...)
-				return err
-			}
-
 			sender := message.NewSender(botClient.API())
 
 			if _, isPrivate := msg.PeerID.(*tg.PeerUser); isPrivate {
@@ -611,11 +604,7 @@ func main() {
 				return err
 			}
 
-			result, err := botClient.API().MessagesGetChatInviteImporters(ctx, &tg.MessagesGetChatInviteImportersRequest{
-				Peer:      chatPeer,
-				Requested: true,
-				Limit:     200,
-			})
+			importers, hashes, err := fetchPendingJoinRequesters(ctx, chatPeer)
 			if err != nil {
 				text := []styling.StyledTextOption{
 					styling.Bold(fmt.Sprintf("Failed to list join requests: %v\n\nMake sure the bot is an admin with invite rights.", err)),
@@ -624,15 +613,8 @@ func main() {
 				return nil
 			}
 
-			hashes := make(map[int64]int64)
-			for _, u := range result.Users {
-				if us, ok := u.(*tg.User); ok {
-					hashes[us.ID] = us.AccessHash
-				}
-			}
-
 			approved, failed := 0, 0
-			for _, req := range result.Importers {
+			for _, req := range importers {
 				_, err := botClient.API().MessagesHideChatJoinRequest(ctx, &tg.MessagesHideChatJoinRequestRequest{
 					Peer:     chatPeer,
 					UserID:   &tg.InputUser{UserID: req.UserID, AccessHash: hashes[req.UserID]},
@@ -642,6 +624,7 @@ func main() {
 					failed++
 					continue
 				}
+				markUserVerified(req.UserID)
 				approved++
 			}
 
@@ -757,6 +740,67 @@ func main() {
 			}
 		}
 
+		return nil
+	})
+
+	// Commands sent inside a channel arrive as UpdateNewChannelMessage, not
+	// UpdateNewMessage - without this, /approveall in channels was ignored.
+	dispatcher.OnNewChannelMessage(func(ctx context.Context, e tg.Entities, update *tg.UpdateNewChannelMessage) error {
+		msg, ok := update.Message.(*tg.Message)
+		if !ok || msg.Out {
+			return nil
+		}
+
+		trackChat(e, msg.PeerID)
+
+		if !strings.HasPrefix(strings.TrimSpace(msg.Message), "/approveall") {
+			return nil
+		}
+
+		sender := message.NewSender(botClient.API())
+
+		var chatPeer tg.InputPeerClass
+		switch p := msg.PeerID.(type) {
+		case *tg.PeerChannel:
+			if ch, found := e.Channels[p.ChannelID]; found {
+				chatPeer = ch.AsInputPeer()
+			} else {
+				chatPeer = &tg.InputPeerChannel{ChannelID: p.ChannelID}
+			}
+		case *tg.PeerChat:
+			chatPeer = &tg.InputPeerChat{ChatID: p.ChatID}
+		}
+		if chatPeer == nil {
+			return nil
+		}
+
+		importers, hashes, err := fetchPendingJoinRequesters(ctx, chatPeer)
+		if err != nil {
+			text := []styling.StyledTextOption{
+				styling.Bold(fmt.Sprintf("Failed to list join requests: %v\n\nMake sure the bot is an admin with invite rights.", err)),
+			}
+			_, _ = sender.To(chatPeer).StyledText(ctx, text...)
+			return nil
+		}
+
+		approved, failed := 0, 0
+		for _, req := range importers {
+			if _, err := botClient.API().MessagesHideChatJoinRequest(ctx, &tg.MessagesHideChatJoinRequestRequest{
+				Peer:     chatPeer,
+				UserID:   &tg.InputUser{UserID: req.UserID, AccessHash: hashes[req.UserID]},
+				Approved: true,
+			}); err != nil {
+				failed++
+				continue
+			}
+			markUserVerified(req.UserID)
+			approved++
+		}
+
+		text := []styling.StyledTextOption{
+			styling.Bold(fmt.Sprintf("✅ Approve All Complete 🟢\n\nApproved: %d\nFailed: %d", approved, failed)),
+		}
+		_, _ = sender.To(chatPeer).StyledText(ctx, text...)
 		return nil
 	})
 
@@ -1012,9 +1056,82 @@ func verifyUserMembership(ctx context.Context, e tg.Entities, userID int64) {
 	_, _ = sender.To(inputPeer).StyledText(bgCtx, text...)
 }
 
+// trackChat remembers every chat the bot has seen, so the join-request
+// sweeper can auto-approve in any channel/group where the bot is admin -
+// not only the configured CHANNEL_ID one.
+var (
+	trackMu      sync.Mutex
+	trackedChats = make(map[int64]tg.InputPeerClass)
+)
+
+func trackChat(e tg.Entities, peerID tg.PeerClass) {
+	var id int64
+	var peer tg.InputPeerClass
+	switch p := peerID.(type) {
+	case *tg.PeerChannel:
+		id = p.ChannelID
+		if ch, found := e.Channels[p.ChannelID]; found {
+			peer = ch.AsInputPeer()
+		} else {
+			peer = &tg.InputPeerChannel{ChannelID: p.ChannelID}
+		}
+	case *tg.PeerChat:
+		id = p.ChatID
+		peer = &tg.InputPeerChat{ChatID: p.ChatID}
+	}
+	if id == 0 || peer == nil {
+		return
+	}
+	trackMu.Lock()
+	trackedChats[id] = peer
+	trackMu.Unlock()
+}
+
+// fetchPendingJoinRequesters lists every user with a pending join request in
+// the given chat, paginating until the pending list is exhausted (or the
+// 10,000-user safety cap is hit). It also returns per-user access hashes.
+func fetchPendingJoinRequesters(ctx context.Context, peer tg.InputPeerClass) ([]tg.ChatInviteImporter, map[int64]int64, error) {
+	var all []tg.ChatInviteImporter
+	hashes := make(map[int64]int64)
+	seen := make(map[int64]struct{})
+
+	for page := 0; page < 50; page++ {
+		result, err := botClient.API().MessagesGetChatInviteImporters(ctx, &tg.MessagesGetChatInviteImportersRequest{
+			Peer:      peer,
+			Requested: true,
+			Limit:     200,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+
+		for _, u := range result.Users {
+			if us, ok := u.(*tg.User); ok {
+				hashes[us.ID] = us.AccessHash
+			}
+		}
+
+		fresh := 0
+		for _, req := range result.Importers {
+			if _, dup := seen[req.UserID]; dup {
+				continue
+			}
+			seen[req.UserID] = struct{}{}
+			all = append(all, req)
+			fresh++
+		}
+
+		if fresh < 200 {
+			break
+		}
+	}
+	return all, hashes, nil
+}
+
 // autoApproveJoinRequests approves every pending join request in the target
-// channel and marks the approved users as verified. It is called periodically
-// from a background goroutine and is a no-op while the bot is not connected.
+// channel and in every tracked chat, marking approved users as verified. It
+// runs periodically from a background goroutine and is a no-op while the bot
+// is not connected.
 func autoApproveJoinRequests() {
 	if botClient == nil {
 		return
@@ -1022,42 +1139,37 @@ func autoApproveJoinRequests() {
 
 	bgCtx := context.Background()
 
-	c := findChannelFor(bgCtx, botClient.API())
-	if c == nil {
-		return
+	peers := make([]tg.InputPeerClass, 0, 4)
+	if c := findChannelFor(bgCtx, botClient.API()); c != nil {
+		peers = append(peers, &tg.InputPeerChannel{ChannelID: c.ID, AccessHash: c.AccessHash})
 	}
-	peer := &tg.InputPeerChannel{ChannelID: c.ID, AccessHash: c.AccessHash}
-
-	result, err := botClient.API().MessagesGetChatInviteImporters(bgCtx, &tg.MessagesGetChatInviteImportersRequest{
-		Peer:      peer,
-		Requested: true,
-		Limit:     200,
-	})
-	if err != nil {
-		// Expected while not connected or if the bot lacks invite rights;
-		// /approveall reports this error explicitly when run manually.
-		return
+	trackMu.Lock()
+	for _, p := range trackedChats {
+		peers = append(peers, p)
 	}
+	trackMu.Unlock()
 
-	hashes := make(map[int64]int64)
-	for _, u := range result.Users {
-		if us, ok := u.(*tg.User); ok {
-			hashes[us.ID] = us.AccessHash
-		}
-	}
-
-	for _, req := range result.Importers {
-		_, err := botClient.API().MessagesHideChatJoinRequest(bgCtx, &tg.MessagesHideChatJoinRequestRequest{
-			Peer:     peer,
-			UserID:   &tg.InputUser{UserID: req.UserID, AccessHash: hashes[req.UserID]},
-			Approved: true,
-		})
+	for _, peer := range peers {
+		importers, hashes, err := fetchPendingJoinRequesters(bgCtx, peer)
 		if err != nil {
-			log.Printf("Auto-approve failed for user %d: %v", req.UserID, err)
+			// Expected while not connected or if the bot lacks invite
+			// rights; /approveall reports this error explicitly when run
+			// manually.
 			continue
 		}
-		markUserVerified(req.UserID)
-		log.Printf("Auto-approved join request from user %d", req.UserID)
+
+		for _, req := range importers {
+			if _, err := botClient.API().MessagesHideChatJoinRequest(bgCtx, &tg.MessagesHideChatJoinRequestRequest{
+				Peer:     peer,
+				UserID:   &tg.InputUser{UserID: req.UserID, AccessHash: hashes[req.UserID]},
+				Approved: true,
+			}); err != nil {
+				log.Printf("Auto-approve failed for user %d: %v", req.UserID, err)
+				continue
+			}
+			markUserVerified(req.UserID)
+			log.Printf("Auto-approved join request from user %d", req.UserID)
+		}
 	}
 }
 
