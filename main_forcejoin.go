@@ -632,11 +632,7 @@ func main() {
 			}
 
 			approved, failed := 0, 0
-			for _, im := range result.Importers {
-				req, ok := im.(*tg.ChatInviteImporter)
-				if !ok {
-					continue
-				}
+			for _, req := range result.Importers {
 				_, err := botClient.API().MessagesHideChatJoinRequest(ctx, &tg.MessagesHideChatJoinRequestRequest{
 					Peer:     chatPeer,
 					UserID:   &tg.InputUser{UserID: req.UserID, AccessHash: hashes[req.UserID]},
