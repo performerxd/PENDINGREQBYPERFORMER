@@ -366,33 +366,25 @@ func languageMarkup() *tg.ReplyInlineMarkup {
 }
 
 // sendAcceptanceDM delivers the "accepted in channel" DM with the
-// "Im Not A Robot" button. Sent from the given client session; useDeepLink
-// selects a t.me deep-link button (userbot-sent messages cannot carry bot
-// callbacks) instead of a callback button.
-func sendAcceptanceDM(api *tg.Client, userPeer tg.InputPeerClass, userID int64, channelTitle string, useDeepLink bool) error {
+// "Im Not A Robot" callback button. It is ALWAYS sent by the bot - the
+// userbot must never DM anyone first. The approved user's name is included
+// in the message.
+func sendAcceptanceDM(api *tg.Client, userPeer tg.InputPeerClass, userID int64, userName, channelTitle string) error {
+	if userName == "" {
+		userName = "New member"
+	}
 	welcomeText := []styling.StyledTextOption{
-		styling.Bold(fmt.Sprintf(t(userID, "accepted_dm"), "New member", channelTitle)),
+		styling.Bold(fmt.Sprintf(t(userID, "accepted_dm"), userName, channelTitle)),
 	}
 	welcomeMarkup := &tg.ReplyInlineMarkup{}
-	if useDeepLink && botUsername != "" {
-		welcomeMarkup.Rows = append(welcomeMarkup.Rows, tg.KeyboardButtonRow{
-			Buttons: []tg.KeyboardButtonClass{
-				&tg.KeyboardButtonURL{
-					Text: "Im Not A Robot 🤖",
-					URL:  fmt.Sprintf("https://t.me/%s?start=not_a_robot", botUsername),
-				},
+	welcomeMarkup.Rows = append(welcomeMarkup.Rows, tg.KeyboardButtonRow{
+		Buttons: []tg.KeyboardButtonClass{
+			&tg.KeyboardButtonCallback{
+				Text: "Im Not A Robot 🤖",
+				Data: []byte("not_a_robot"),
 			},
-		})
-	} else {
-		welcomeMarkup.Rows = append(welcomeMarkup.Rows, tg.KeyboardButtonRow{
-			Buttons: []tg.KeyboardButtonClass{
-				&tg.KeyboardButtonCallback{
-					Text: "Im Not A Robot 🤖",
-					Data: []byte("not_a_robot"),
-				},
-			},
-		})
-	}
+		},
+	})
 
 	bgCtx := context.Background()
 	s := message.NewSender(api)
@@ -935,7 +927,11 @@ func main() {
 				return err
 			}
 
-			approved, failed, aerr := runApproveAllForChannel(ctx, botChannel, channelID, channelTitle)
+			var cmdSenderID int64
+			if fu, ok := msg.FromID.(*tg.PeerUser); ok {
+				cmdSenderID = fu.UserID
+			}
+			approved, failed, aerr := runApproveAllForChannel(ctx, botChannel, channelID, channelTitle, cmdSenderID)
 			if aerr != nil {
 				text := []styling.StyledTextOption{
 					styling.Bold("❌ " + aerr.Error()),
@@ -1209,7 +1205,7 @@ func main() {
 			senderID = fu.UserID
 		}
 
-		approved, failed, aerr := runApproveAllForChannel(ctx, botChannel, p.ChannelID, channelTitle)
+		approved, failed, aerr := runApproveAllForChannel(ctx, botChannel, p.ChannelID, channelTitle, senderID)
 		if aerr != nil {
 			text := []styling.StyledTextOption{
 				styling.Bold("❌ " + aerr.Error()),
@@ -1273,7 +1269,7 @@ func main() {
 					channelTitle = ch.Title
 				}
 			}
-			sendAcceptanceDM(botClient.API(), userPeer, update.UserID, channelTitle, false)
+			sendAcceptanceDM(botClient.API(), userPeer, update.UserID, user.FirstName, channelTitle)
 		}
 		return nil
 	})
@@ -2662,13 +2658,53 @@ func refreshUserbotPeers(ctx context.Context) bool {
 	return true
 }
 
+// notifyPromoteUserbot DMs the channel admin from the BOT (personal message)
+// asking them to make the userbot an admin. The userbot itself must never
+// message anyone first - all first contact comes from the bot.
+func notifyPromoteUserbot(ctx context.Context, adminID int64, channelTitle string) bool {
+	if adminID == 0 {
+		return false
+	}
+	trackMu.Lock()
+	peer := userPeers[adminID]
+	trackMu.Unlock()
+	if peer == nil {
+		return false
+	}
+	if channelTitle == "" {
+		channelTitle = "the channel"
+	}
+	ubName := "@userbot"
+	ubURL := ""
+	if userbotUser != nil && userbotUser.Username != "" {
+		ubName = "@" + userbotUser.Username
+		ubURL = "https://t.me/" + userbotUser.Username
+	}
+	text := []styling.StyledTextOption{
+		styling.Bold(fmt.Sprintf("⚠️ Action Required\n\n%s must be an admin in %s with the \"Invite Users\" permission so I can approve pending join requests.\n\nThis is one time only - after that, /approveall works automatically.\n\n1️⃣ Tap the button below to open %s\n2️⃣ Add them as an admin in %s\n3️⃣ Enable the \"Invite Users\" permission\n4️⃣ Run /approveall in the channel again", ubName, channelTitle, ubName, channelTitle)),
+	}
+	markup := &tg.ReplyInlineMarkup{}
+	if ubURL != "" {
+		markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
+			Buttons: []tg.KeyboardButtonClass{
+				&tg.KeyboardButtonURL{
+					Text: "➕ Add " + ubName + " As Admin",
+					URL:  ubURL,
+				},
+			},
+		})
+	}
+	_, err := message.NewSender(botClient.API()).To(peer).Markup(markup).StyledText(ctx, text...)
+	return err == nil
+}
+
 // runApproveAllForChannel purges every pending join request in a channel.
 // Bots cannot list join requests (BOT_METHOD_INVALID), so the bot pulls its
 // companion userbot in: it adds the userbot to the channel, grants it admin
 // rights with "Invite Users", the userbot lists and approves everything, and
 // finally leaves the channel again. Brand-new requests don't need this -
 // the bot approves those directly from updateBotChatInviteRequester.
-func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClass, channelID int64, channelTitle string) (int, int, error) {
+func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClass, channelID int64, channelTitle string, senderID int64) (int, int, error) {
 	if userbotClient == nil || userbotUser == nil {
 		return 0, 0, fmt.Errorf("the userbot is not logged in yet - wait for the login to finish and run /approveall again")
 	}
@@ -2701,12 +2737,13 @@ func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClas
 	var ubPeer tg.InputPeerClass
 	var importers []tg.ChatInviteImporter
 	var hashes map[int64]int64
+	var names map[int64]string
 	listed := false
 
 	if p := userbotLookupChannel(ctx, channelID, true); p != nil {
-		imps, hs, lerr := fetchPendingJoinRequestersWith(ctx, userbotClient.API(), p)
+		imps, hs, nm, lerr := fetchPendingJoinRequestersWith(ctx, userbotClient.API(), p)
 		if lerr == nil {
-			ubPeer, importers, hashes, listed = p, imps, hs, true
+			ubPeer, importers, hashes, names, listed = p, imps, hs, nm, true
 		}
 	}
 
@@ -2731,7 +2768,13 @@ func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClas
 			UserID:      ubInput,
 			AdminRights: tg.ChatAdminRights{InviteUsers: true},
 		}); err != nil {
-			return 0, 0, fmt.Errorf("@%s was added to the channel, but Telegram does not allow bots to grant admin rights. Please make @%s an admin of this channel with the 'Invite Users' permission (one time only), then run /approveall again", userbotUser.Username, userbotUser.Username)
+			// DM the channel admin (the person who ran the command) from the
+			// bot with one-tap instructions - the userbot never messages
+			// anyone first.
+			if notifyPromoteUserbot(ctx, senderID, channelTitle) {
+				return 0, 0, fmt.Errorf("@%s was added to the channel, but Telegram does not allow bots to grant admin rights. Check your DM from me for one-tap instructions to make @%s an admin with the 'Invite Users' permission, then run /approveall again", userbotUser.Username, userbotUser.Username)
+			}
+			return 0, 0, fmt.Errorf("Telegram does not allow bots to grant admin rights. Please make @%s an admin of this channel with the 'Invite Users' permission (one time only), then run /approveall again", userbotUser.Username)
 		}
 
 		// Give the userbot's session a moment to see the new channel,
@@ -2749,13 +2792,18 @@ func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClas
 	}
 
 	if !listed {
-		imps, hs, lerr := fetchPendingJoinRequestersWith(ctx, userbotClient.API(), ubPeer)
+		imps, hs, nm, lerr := fetchPendingJoinRequestersWith(ctx, userbotClient.API(), ubPeer)
 		if lerr != nil {
+			// Userbot is in the channel but not an admin - DM the admin who
+			// ran the command with one-tap instructions (bot sends it).
+			if notifyPromoteUserbot(ctx, senderID, channelTitle) {
+				return 0, 0, fmt.Errorf("list join requests: %w\nCheck your DM from me - @%s needs admin rights with 'Invite Users' in this channel", lerr, userbotUser.Username)
+			}
 			return 0, 0, fmt.Errorf("list join requests: %w\nMake sure @%s has admin rights with 'Invite Users' in this channel", lerr, userbotUser.Username)
 		}
-		importers, hashes = imps, hs
+		importers, hashes, names = imps, hs, nm
 	}
-	approved, failed := approveJoiners(ctx, userbotClient.API(), ubPeer, importers, hashes, channelTitle)
+	approved, failed := approveJoiners(ctx, ubPeer, importers, hashes, names, channelTitle)
 
 	// Clean up: the userbot leaves the channel again (channel owners cannot
 	// leave - ignore that error).
@@ -2770,11 +2818,11 @@ func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClas
 
 // approveJoiners approves every listed join requester via the given client
 // and sends each approved user the acceptance DM with the "Im Not A Robot"
-// deep-link button (the DM comes from the listing session - the userbot -
-// which holds the requester access hashes).
-func approveJoiners(ctx context.Context, api *tg.Client, peer tg.InputPeerClass, importers []tg.ChatInviteImporter, hashes map[int64]int64, channelTitle string) (approved, failed int) {
+// callback button. The DM is ALWAYS sent by the bot (which knows the user's
+// session peer) - the userbot never DMs anyone first.
+func approveJoiners(ctx context.Context, peer tg.InputPeerClass, importers []tg.ChatInviteImporter, hashes map[int64]int64, names map[int64]string, channelTitle string) (approved, failed int) {
 	for _, req := range importers {
-		if _, err := api.MessagesHideChatJoinRequest(ctx, &tg.MessagesHideChatJoinRequestRequest{
+		if _, err := userbotClient.API().MessagesHideChatJoinRequest(ctx, &tg.MessagesHideChatJoinRequestRequest{
 			Peer:     peer,
 			UserID:   &tg.InputUser{UserID: req.UserID, AccessHash: hashes[req.UserID]},
 			Approved: true,
@@ -2785,22 +2833,16 @@ func approveJoiners(ctx context.Context, api *tg.Client, peer tg.InputPeerClass,
 		}
 		markUserVerified(req.UserID)
 		approved++
-		// Send the acceptance DM from the BOT (not the userbot) whenever
-		// the bot knows this user's session hash; fall back to the
-		// userbot deep-link DM only for users the bot has never seen.
-		sentByBot := false
+		// Send the acceptance DM from the BOT only. If the bot has never
+		// seen this user, no DM is sent - the userbot must never message
+		// anyone first.
 		trackMu.Lock()
 		botPeer := userPeers[req.UserID]
 		trackMu.Unlock()
 		if botPeer != nil {
-			if err := sendAcceptanceDM(botClient.API(), botPeer, req.UserID, channelTitle, false); err == nil {
-				sentByBot = true
-			}
-		}
-		if !sentByBot {
-			if p := (&tg.InputPeerUser{UserID: req.UserID, AccessHash: hashes[req.UserID]}); p.UserID != 0 {
-				sendAcceptanceDM(api, p, req.UserID, channelTitle, true)
-			}
+			sendAcceptanceDM(botClient.API(), botPeer, req.UserID, names[req.UserID], channelTitle)
+		} else {
+			log.Printf("No bot peer for user %d - acceptance DM skipped", req.UserID)
 		}
 	}
 	return approved, failed
@@ -2808,10 +2850,12 @@ func approveJoiners(ctx context.Context, api *tg.Client, peer tg.InputPeerClass,
 
 // fetchPendingJoinRequestersWith lists every user with a pending join request
 // in the given chat, paginating until the pending list is exhausted (or the
-// 10,000-user safety cap is hit). It also returns per-user access hashes.
-func fetchPendingJoinRequestersWith(ctx context.Context, api *tg.Client, peer tg.InputPeerClass) ([]tg.ChatInviteImporter, map[int64]int64, error) {
+// 10,000-user safety cap is hit). It also returns per-user access hashes and
+// display names.
+func fetchPendingJoinRequestersWith(ctx context.Context, api *tg.Client, peer tg.InputPeerClass) ([]tg.ChatInviteImporter, map[int64]int64, map[int64]string, error) {
 	var all []tg.ChatInviteImporter
 	hashes := make(map[int64]int64)
+	names := make(map[int64]string)
 	seen := make(map[int64]struct{})
 
 	// Offset must advance to the last importer of the previous page,
@@ -2826,12 +2870,13 @@ func fetchPendingJoinRequestersWith(ctx context.Context, api *tg.Client, peer tg
 			Limit:      200,
 		})
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 
 		for _, u := range result.Users {
 			if us, ok := u.(*tg.User); ok {
 				hashes[us.ID] = us.AccessHash
+				names[us.ID] = strings.TrimSpace(us.FirstName + " " + us.LastName)
 			}
 		}
 
@@ -2852,7 +2897,7 @@ func fetchPendingJoinRequestersWith(ctx context.Context, api *tg.Client, peer tg
 			break
 		}
 	}
-	return all, hashes, nil
+	return all, hashes, names, nil
 }
 
 func runBroadcast(adminID int64, msgID int) {
