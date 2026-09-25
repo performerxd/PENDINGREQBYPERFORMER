@@ -75,7 +75,7 @@ var translations = map[string]map[string]string{
 		"start_verified":     "Hey %s 👋,\n\nWhat can this bot do?\n\n🤖 I automatically approve new member join requests for channels & groups. Add me as an admin with \"Invite Users via Link\" permission and I will handle the rest!\n\n⚡️ /approveall - approve all pending requests\n\n👨‍💻 Made by PERFORMERXD",
 		"start_unverified":   "Hey %s 👋,\n\nWhat can this bot do?\n\n🤖 I automatically approve new member join requests for channels & groups.\n\n📢 You must join our support channel first to use this bot. Join now and verify your membership!",
 		"accepted_dm":        "❤️ %s has been accepted in %s!\n\nPlease Click \"Im Not A Robot 🤖\" Button To Verify That You Are A Human.",
-		"usage_guide":        "Usage Guide 📖\n\n① Add me to your channel/group as an admin\n┆\n② Give me the \"Invite Users via Link\" permission\n┆\n③ I will auto-approve every new join request\n┆\n④ Send /approveall in the channel/group to approve all pending requests\n┆\n⑤ Use /broadcast to message all your users\n┆\n⑥ Use /language to change your language",
+		"usage_guide":        "Usage Guide 📖\n\n① Join our private channel\n┆\n② Verify your membership\n┆\n③ Use /broadcast to send messages\n┆\n④ Use /approveall in groups",
 		"verify_complete":    "✅ Verification Complete!\n\nYou are now a verified member. Use /start to access all features.",
 		"verify_not_member":  "❌ You are not a member of our channel yet.\n\nPlease join first, then click verify again.",
 		"approveall_result":  "✅ Approve All Complete 🟢\n\nApproved: %d\nFailed: %d",
@@ -1385,11 +1385,61 @@ var (
 	trackMu      sync.Mutex
 	trackedChats = make(map[int64]tg.InputPeerClass)
 	userPeers    = make(map[int64]*tg.InputPeerUser)
+	peersLoaded  bool
 )
+
+var peersFile = filepath.Join("data", "user_peers.json")
+
+func loadUserPeers() {
+	trackMu.Lock()
+	defer trackMu.Unlock()
+	if peersLoaded {
+		return
+	}
+	peersLoaded = true
+	raw, err := os.ReadFile(peersFile)
+	if err != nil {
+		return
+	}
+	var m map[int64]struct {
+		UserID     int64 `json:"user_id"`
+		AccessHash int64 `json:"access_hash"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return
+	}
+	for id, row := range m {
+		userPeers[id] = &tg.InputPeerUser{UserID: row.UserID, AccessHash: row.AccessHash}
+	}
+}
+
+func saveUserPeers() {
+	trackMu.Lock()
+	defer trackMu.Unlock()
+	m := make(map[int64]struct {
+		UserID     int64 `json:"user_id"`
+		AccessHash int64 `json:"access_hash"`
+	}, len(userPeers))
+	for id, p := range userPeers {
+		m[id] = struct {
+			UserID     int64 `json:"user_id"`
+			AccessHash int64 `json:"access_hash"`
+		}{UserID: p.UserID, AccessHash: p.AccessHash}
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(peersFile), 0o755); err != nil {
+		return
+	}
+	_ = os.WriteFile(peersFile, raw, 0o644)
+}
 
 // trackUserPeer remembers each user's InputPeer (with access hash) so the
 // bot can proactively message them - required by Telegram, a bare
-// InputPeerUser without a hash fails with PEER_ID_INVALID.
+// InputPeerUser without a hash fails with PEER_ID_INVALID. Persisted to
+// disk so bot-sent DMs survive redeploys.
 func trackUserPeer(e tg.Entities, userID int64) {
 	if userID == 0 {
 		return
@@ -1398,9 +1448,11 @@ func trackUserPeer(e tg.Entities, userID int64) {
 	if !ok {
 		return
 	}
+	loadUserPeers()
 	trackMu.Lock()
 	userPeers[userID] = &tg.InputPeerUser{UserID: u.ID, AccessHash: u.AccessHash}
 	trackMu.Unlock()
+	saveUserPeers()
 }
 
 func trackChat(e tg.Entities, peerID tg.PeerClass) {
