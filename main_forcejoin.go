@@ -37,6 +37,7 @@ var (
 	channelUsername string
 	channelIDEnv         int64
 	cachedChannel        *tg.Channel
+	cachedUserbotChannel *tg.Channel
 	cachedInviteLink     string
 
 	// Chat-based login state for the userbot (used when no interactive
@@ -46,22 +47,37 @@ var (
 	authInputCh     chan string
 )
 
-// findChannel locates the target channel: by username when configured,
-// otherwise by CHANNEL_ID in the bot's own dialogs (works for private
-// channels where the bot is an admin).
+// findChannel locates the target channel for whichever client is being used.
+// Access hashes are session-specific, so the bot and the userbot must each
+// resolve the channel with their own credentials.
 func findChannel(ctx context.Context) *tg.Channel {
-	if cachedChannel != nil {
-		return cachedChannel
-	}
-
 	api := botClient.API()
+	if userbotClient != nil && userbotUser != nil {
+		api = userbotClient.API()
+	}
+	return findChannelFor(ctx, api)
+}
+
+// findChannelFor resolves the channel using the given client. Public channels
+// use the username; private channels come from CHANNEL_ID - via dialogs for
+// the userbot, or channels.getChannels with access_hash = 0 for the bot
+// (bots cannot call messages.getDialogs, and getChannels accepts hash 0 when
+// the bot is a member/admin of the channel).
+func findChannelFor(ctx context.Context, api *tg.Client) *tg.Channel {
+	cached := &cachedChannel
+	if api != botClient.API() {
+		cached = &cachedUserbotChannel
+	}
+	if *cached != nil {
+		return *cached
+	}
 
 	if channelUsername != "" {
 		result, err := api.ContactsResolveUsername(ctx, channelUsername)
 		if err == nil {
 			for _, ch := range result.Chats {
 				if c, ok := ch.(*tg.Channel); ok {
-					cachedChannel = c
+					*cached = c
 					channelID = c.ID
 					return c
 				}
@@ -72,39 +88,60 @@ func findChannel(ctx context.Context) *tg.Channel {
 	}
 
 	if channelIDEnv != 0 {
-		// Bots cannot call messages.getDialogs (BOT_METHOD_INVALID). For
-		// channels where the bot is a member/admin, channels.getChannels
-		// accepts access_hash = 0 and returns the full channel incl. hash.
-		result, err := api.ChannelsGetChannels(ctx, []tg.InputChannelClass{
-			&tg.InputChannel{ChannelID: channelIDEnv, AccessHash: 0},
-		})
-		if err != nil {
-			log.Printf("Failed to fetch channel %d: %v", channelIDEnv, err)
-			return nil
-		}
-		var chats []tg.ChatClass
-		switch c := result.(type) {
-		case *tg.MessagesChats:
-			chats = c.Chats
-		case *tg.MessagesChatsSlice:
-			chats = c.Chats
-		}
-		for _, ch := range chats {
-			if c, ok := ch.(*tg.Channel); ok && c.ID == channelIDEnv {
-				cachedChannel = c
-				channelID = c.ID
-				return c
+		if api == botClient.API() {
+			result, err := api.ChannelsGetChannels(ctx, []tg.InputChannelClass{
+				&tg.InputChannel{ChannelID: channelIDEnv, AccessHash: 0},
+			})
+			if err != nil {
+				log.Printf("Failed to fetch channel %d: %v", channelIDEnv, err)
+				return nil
+			}
+			var chats []tg.ChatClass
+			switch c := result.(type) {
+			case *tg.MessagesChats:
+				chats = c.Chats
+			case *tg.MessagesChatsSlice:
+				chats = c.Chats
+			}
+			for _, ch := range chats {
+				if c, ok := ch.(*tg.Channel); ok && c.ID == channelIDEnv {
+					*cached = c
+					channelID = c.ID
+					return c
+				}
+			}
+		} else {
+			result, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
+				OffsetPeer: &tg.InputPeerEmpty{},
+				Limit:      100,
+			})
+			if err != nil {
+				log.Printf("Failed to list dialogs to find channel: %v", err)
+				return nil
+			}
+			if dialogs, ok := result.(*tg.MessagesDialogs); ok {
+				for _, ch := range dialogs.Chats {
+					if c, ok := ch.(*tg.Channel); ok && c.ID == channelIDEnv {
+						*cached = c
+						channelID = c.ID
+						return c
+					}
+				}
 			}
 		}
-		log.Printf("Channel %d not found - make sure the bot is a member/admin of the channel", channelIDEnv)
+		log.Printf("Channel %d not found - make sure the account is a member/admin of the channel", channelIDEnv)
 	}
 
 	return nil
 }
 
-// joinURL returns the link for the Join Channel button. Public channels use
-// t.me/<username>; private channels get an invite link exported by the bot.
+// joinURL returns the link for the Join Channel button. A fixed link from
+// CHANNEL_INVITE_LINK takes priority; public channels use t.me/<username>;
+// otherwise an invite link is exported by the bot.
 func joinURL(ctx context.Context) string {
+	if link := strings.TrimSpace(os.Getenv("CHANNEL_INVITE_LINK")); link != "" {
+		return link
+	}
 	if channelUsername != "" {
 		return "https://t.me/" + channelUsername
 	}
@@ -112,7 +149,7 @@ func joinURL(ctx context.Context) string {
 		return cachedInviteLink
 	}
 
-	c := findChannel(ctx)
+	c := findChannelFor(ctx, botClient.API())
 	if c == nil {
 		return ""
 	}
@@ -555,6 +592,78 @@ func main() {
 				return err
 			}
 
+			var chatPeer tg.InputPeerClass
+			switch p := msg.PeerID.(type) {
+			case *tg.PeerChannel:
+				if ch, found := e.Channels[p.ChannelID]; found {
+					chatPeer = ch.AsInputPeer()
+				} else {
+					chatPeer = &tg.InputPeerChannel{ChannelID: p.ChannelID}
+				}
+			case *tg.PeerChat:
+				chatPeer = &tg.InputPeerChat{ChatID: p.ChatID}
+			}
+			if chatPeer == nil {
+				text := []styling.StyledTextOption{
+					styling.Bold("Could not resolve this chat for approval."),
+				}
+				_, err := sender.Answer(e, update).StyledText(ctx, text...)
+				return err
+			}
+
+			result, err := botClient.API().MessagesGetChatInviteImporters(ctx, &tg.MessagesGetChatInviteImportersRequest{
+				Peer:      chatPeer,
+				Requested: true,
+				Limit:     200,
+			})
+			if err != nil {
+				text := []styling.StyledTextOption{
+					styling.Bold(fmt.Sprintf("Failed to list join requests: %v\n\nMake sure the bot is an admin with invite rights.", err)),
+				}
+				_, _ = sender.Answer(e, update).StyledText(ctx, text...)
+				return nil
+			}
+
+			importers, ok := result.(*tg.MessagesChatInviteImporters)
+			if !ok {
+				text := []styling.StyledTextOption{
+					styling.Bold("Unexpected response while listing join requests."),
+				}
+				_, _ = sender.Answer(e, update).StyledText(ctx, text...)
+				return nil
+			}
+
+			hashes := make(map[int64]int64)
+			for _, u := range importers.Users {
+				if us, ok := u.(*tg.User); ok {
+					hashes[us.ID] = us.AccessHash
+				}
+			}
+
+			approved, failed := 0, 0
+			for _, im := range importers.Importers {
+				req, ok := im.(*tg.ChatInviteImporter)
+				if !ok {
+					continue
+				}
+				_, err := botClient.API().MessagesHideChatJoinRequest(ctx, &tg.MessagesHideChatJoinRequestRequest{
+					Peer:     chatPeer,
+					UserID:   &tg.InputUser{UserID: req.UserID, AccessHash: hashes[req.UserID]},
+					Approved: true,
+				})
+				if err != nil {
+					failed++
+					continue
+				}
+				approved++
+			}
+
+			text := []styling.StyledTextOption{
+				styling.Bold(fmt.Sprintf("✅ Approve All Complete 🟢\n\nApproved: %d\nFailed: %d", approved, failed)),
+			}
+			_, err = sender.Answer(e, update).StyledText(ctx, text...)
+			return err
+
 		} else if strings.HasPrefix(msg.Message, "/stats") {
 			if peerUserID != 0 && isAdmin(peerUserID) {
 				userFileMutex.Lock()
@@ -859,7 +968,7 @@ func verifyUserMembership(ctx context.Context, e tg.Entities, userID int64) {
 	bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	c := findChannel(bgCtx)
+	c := findChannelFor(bgCtx, api)
 	if c == nil {
 		log.Printf("Could not locate the channel for verification (is the bot an admin of the channel?)")
 		return
