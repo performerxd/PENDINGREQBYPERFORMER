@@ -1024,9 +1024,7 @@ func main() {
 							}
 						}
 					} else {
-						if res, err := botClient.API().MessagesGetMessages(ctx, &tg.MessagesGetMessagesRequest{
-							ID: []tg.InputMessageClass{&tg.InputMessageID{ID: rt.ReplyToMsgID}},
-						}); err == nil {
+						if res, err := botClient.API().MessagesGetMessages(ctx, []tg.InputMessageClass{&tg.InputMessageID{ID: rt.ReplyToMsgID}}); err == nil {
 							if mm2, ok := res.(*tg.MessagesMessages); ok {
 								for _, m := range mm2.Messages {
 									if mm, ok := m.(*tg.Message); ok && mm.FromID != nil {
@@ -1742,7 +1740,7 @@ func saveTrackedChats(e tg.Entities) {
 		case *tg.InputPeerChat:
 			row.Type = "group"
 		}
-		if e != nil {
+		{
 			if ch, found := e.Channels[id]; found {
 				row.Title = ch.Title
 				row.AccessHash = ch.AccessHash
@@ -1878,37 +1876,27 @@ func collectGroups(ctx context.Context) []groupInfo {
 			if self != nil {
 				if _, err := botClient.API().ChannelsGetParticipant(ctx, &tg.ChannelsGetParticipantRequest{
 					Channel:     input,
-					Participant: &tg.InputUser{UserID: self.ID, AccessHash: self.AccessHash},
+					Participant: &tg.InputPeerUser{UserID: self.ID, AccessHash: self.AccessHash},
 				}); err != nil {
 					continue
 				}
 			}
-			full, err := botClient.API().ChannelsGetFullChannel(ctx, &tg.ChannelsGetFullChannelRequest{Channel: input})
+			full, err := botClient.API().ChannelsGetFullChannel(ctx, input)
 			if err != nil {
 				continue
 			}
-			var f *tg.ChannelFull
-			if fc, ok := full.(*tg.ChannelFull); ok {
-				f = fc
-			} else if fc, ok := full.(*tg.MessagesChatFull); ok {
-				if cf, ok := fc.FullChat.(*tg.ChannelFull); ok {
-					f = cf
-				}
-			}
-			if f == nil {
+			f, ok := full.FullChat.(*tg.ChannelFull)
+			if !ok {
 				continue
 			}
 			out = append(out, groupInfo{ID: id, Type: "supergroup", Title: row.Title, Members: f.ParticipantsCount, AccessHash: ipc.AccessHash})
 
 		case "group":
-			full, err := botClient.API().ChatsGetFullChat(ctx, &tg.ChatsGetFullChatRequest{ChatID: id})
+			full, err := botClient.API().MessagesGetFullChat(ctx, &tg.MessagesGetFullChatRequest{ChatID: id})
 			if err != nil {
 				continue
 			}
-			mcf, ok := full.(*tg.MessagesChatFull)
-			if !ok {
-				continue
-			}
+			mcf := full
 			cf, ok := mcf.FullChat.(*tg.ChatFull)
 			if !ok {
 				continue
@@ -2282,7 +2270,7 @@ func editBroadcastProgress(ctx context.Context, bc *adminBroadcast, note string,
 		Peer:    bc.ProgressPeer,
 		ID:      bc.ProgressMsgID,
 		Message: broadcastProgressText(bc, note),
-		Markup:  broadcastButtons(paused),
+		ReplyMarkup: broadcastButtons(paused),
 	})
 	if err != nil {
 		log.Printf("Progress update failed: %v", err)
@@ -2324,7 +2312,7 @@ func runAdminBroadcast(adminID int64) {
 	}
 	sender := message.NewSender(botClient.API())
 	if sent, err := sender.To(bc.ProgressPeer).Markup(broadcastButtons(false)).StyledText(ctx,
-		styling.Bold(broadcastProgressText(bc, ""))...); err == nil && sent != nil {
+		styling.Bold(broadcastProgressText(bc, ""))); err == nil && sent != nil {
 		if ups, ok := sent.(*tg.Updates); ok {
 			for _, u := range ups.Updates {
 				if mu, ok := u.(*tg.UpdateNewMessage); ok {
