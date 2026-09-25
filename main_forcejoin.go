@@ -835,10 +835,9 @@ func main() {
 		markUserVerified(update.UserID)
 		log.Printf("Approved new join request from user %d", update.UserID)
 
-		// Growth loop: announce the acceptance in the channel with an
-		// "Im Not A Robot" button. Clicking it deep-links into the bot with
-		// /start, which shows the force-join gate - turning every approved
-		// member into a new bot user.
+		// Growth loop: DM the approved user with an "Im Not A Robot" button.
+		// Clicking it runs /start (the force-join gate) - turning every
+		// approved member into a new bot user.
 		if botUsername != "" {
 			var channelTitle string
 			if p, ok := update.Peer.(*tg.PeerChannel); ok {
@@ -847,30 +846,36 @@ func main() {
 				}
 			}
 			firstName := "New member"
-			if user, found := e.Users[update.UserID]; found && user.FirstName != "" {
-				firstName = user.FirstName
+			var userPeer tg.InputPeerClass
+			if user, found := e.Users[update.UserID]; found {
+				if user.FirstName != "" {
+					firstName = user.FirstName
+				}
+				userPeer = user.AsInputPeer()
 			}
 
-			welcomeText := []styling.StyledTextOption{
-				styling.Bold(fmt.Sprintf("❤️ %s has been accepted in %s!\n\nPlease Click \"Im Not A Robot 🤖\" Button To Verify That You Are A Human.", firstName, channelTitle)),
-			}
-			welcomeMarkup := &tg.ReplyInlineMarkup{
-				Rows: []tg.KeyboardButtonRow{
-					{
-						Buttons: []tg.KeyboardButtonClass{
-							&tg.KeyboardButtonURL{
-								Text: "Im Not A Robot 🤖",
-								URL:  fmt.Sprintf("https://t.me/%s?start=not_a_robot", botUsername),
+			if userPeer != nil {
+				welcomeText := []styling.StyledTextOption{
+					styling.Bold(fmt.Sprintf("❤️ %s has been accepted in %s!\n\nPlease Click \"Im Not A Robot 🤖\" Button To Verify That You Are A Human.", firstName, channelTitle)),
+				}
+				welcomeMarkup := &tg.ReplyInlineMarkup{
+					Rows: []tg.KeyboardButtonRow{
+						{
+							Buttons: []tg.KeyboardButtonClass{
+								&tg.KeyboardButtonCallback{
+									Text: "Im Not A Robot 🤖",
+									Data: []byte("not_a_robot"),
+								},
 							},
 						},
 					},
-				},
-			}
+				}
 
-			bgCtx := context.Background()
-			welcomeSender := message.NewSender(botClient.API())
-			if _, err := welcomeSender.To(peer).Markup(welcomeMarkup).StyledText(bgCtx, welcomeText...); err != nil {
-				log.Printf("Failed to send acceptance message in channel: %v", err)
+				bgCtx := context.Background()
+				welcomeSender := message.NewSender(botClient.API())
+				if _, err := welcomeSender.To(userPeer).Markup(welcomeMarkup).StyledText(bgCtx, welcomeText...); err != nil {
+					log.Printf("Failed to send acceptance DM to user %d: %v", update.UserID, err)
+				}
 			}
 		}
 		return nil
@@ -906,6 +911,76 @@ func main() {
 						},
 					},
 				},
+			}
+
+		} else if data == "not_a_robot" {
+			// Clicking "Im Not A Robot" runs the /start flow (force join).
+			var firstName string
+			if user, found := e.Users[update.UserID]; found {
+				firstName = user.FirstName
+			}
+			if firstName == "" {
+				firstName = "User"
+			}
+
+			if isVerifiedMember(update.UserID) {
+				text = []styling.StyledTextOption{
+					styling.Bold(fmt.Sprintf("Hey %s 👋,\n\nWhat can this bot do?\n\n🤖 I automatically approve new member join requests for channels & groups. Add me as an admin with \"Invite Users via Link\" permission and I will handle the rest!\n\n⚡️ /approveall - approve all pending requests\n\n🎁 1 Free Bot For Free Users\n\n👨‍💻 Made by PERFORMERXD", firstName)),
+				}
+				markup = &tg.ReplyInlineMarkup{}
+				if supportLink := joinURL(ctx); supportLink != "" {
+					markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
+						Buttons: []tg.KeyboardButtonClass{
+							&tg.KeyboardButtonURL{
+								Text: "📢 Support Channel",
+								URL:  supportLink,
+							},
+							&tg.KeyboardButtonURL{
+								Text: "👨‍💻 Developer",
+								URL:  "https://t.me/PERFORMERXD",
+							},
+						},
+					})
+					markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
+						Buttons: []tg.KeyboardButtonClass{
+							&tg.KeyboardButtonURL{
+								Text: "🆓 1 Free Bot For Free Users",
+								URL:  supportLink,
+							},
+						},
+					})
+				}
+				markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
+					Buttons: []tg.KeyboardButtonClass{
+						&tg.KeyboardButtonCallback{
+							Text: "Usage Guide",
+							Data: []byte("usage_guide"),
+						},
+					},
+				})
+			} else {
+				text = []styling.StyledTextOption{
+					styling.Bold(fmt.Sprintf("Hey %s 👋,\n\nWhat can this bot do?\n\n🤖 I automatically approve new member join requests for channels & groups.\n\n📢 You must join our support channel first to use this bot. Join now and verify your membership!", firstName)),
+				}
+				markup = &tg.ReplyInlineMarkup{}
+				if link := joinURL(ctx); link != "" {
+					markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
+						Buttons: []tg.KeyboardButtonClass{
+							&tg.KeyboardButtonURL{
+								Text: "📢 Support Channel",
+								URL:  link,
+							},
+						},
+					})
+				}
+				markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
+					Buttons: []tg.KeyboardButtonClass{
+						&tg.KeyboardButtonCallback{
+							Text: "✅ Verify Membership",
+							Data: []byte("verify_membership"),
+						},
+					},
+				})
 			}
 
 		} else if data == "cancel_broadcast" {
