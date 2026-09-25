@@ -1892,7 +1892,7 @@ func collectGroups(ctx context.Context) []groupInfo {
 			out = append(out, groupInfo{ID: id, Type: "supergroup", Title: row.Title, Members: f.ParticipantsCount, AccessHash: ipc.AccessHash})
 
 		case "group":
-			full, err := botClient.API().MessagesGetFullChat(ctx, &tg.MessagesGetFullChatRequest{ChatID: id})
+			full, err := botClient.API().MessagesGetFullChat(ctx, id)
 			if err != nil {
 				continue
 			}
@@ -1904,7 +1904,8 @@ func collectGroups(ctx context.Context) []groupInfo {
 			// Basic groups: our admin rights come back on the chat object.
 			isAdminChat := false
 			for _, c := range mcf.Chats {
-				if chat, ok := c.(*tg.Chat); ok && chat.ID == id && chat.AdminRights != nil {
+				if chat, ok := c.(*tg.Chat); ok && chat.ID == id &&
+					(chat.Creator || chat.AdminRights != tg.ChatAdminRights{}) {
 					isAdminChat = true
 					if row.Title == "" {
 						row.Title = chat.Title
@@ -1914,7 +1915,7 @@ func collectGroups(ctx context.Context) []groupInfo {
 			if !isAdminChat {
 				continue
 			}
-			out = append(out, groupInfo{ID: id, Type: "group", Title: row.Title, Members: cf.ParticipantsCount})
+			out = append(out, groupInfo{ID: id, Type: "group", Title: row.Title, Members: cf.ChatParticipantsCount})
 		}
 	}
 
