@@ -44,8 +44,8 @@ var (
 
 type botUserRow struct {
 	UserID     int64      `json:"user_id"`
-	IsAdmin    bool       `json:"is_admin"`
-	VerifiedAt *time.Time `json:"verified_at"`
+	IsAdmin    bool       `json:"is_admin,omitempty"`
+	VerifiedAt *time.Time `json:"verified_at,omitempty"`
 }
 
 func initSupabaseStore() bool {
@@ -135,21 +135,47 @@ func loadSupabaseStore(ctx context.Context) {
 		}
 	}
 
-	// Seed admins from the legacy data/admins.txt the first time we run
-	// against an empty admins set.
-	if len(adminUsers) == 0 {
-		for _, id := range readLegacyAdminIDs() {
-			if err := supabaseRequest(ctx, http.MethodPost, "/rest/v1/"+supabaseTable,
-				[]botUserRow{{UserID: id, IsAdmin: true}}, nil); err != nil {
-				log.Printf("Supabase admin seed failed for %d: %v", id, err)
-				continue
-			}
-			adminUsers[id] = struct{}{}
-			log.Printf("Seeded admin %d into Supabase", id)
+	// Ensure configured admins (ADMIN_USER_IDS env + legacy data/admins.txt)
+	// always exist in Supabase. Runs on every startup so a lost admin flag
+	// is restored automatically.
+	seedSeen := make(map[int64]struct{})
+	for _, id := range append(readEnvAdminIDs(), readLegacyAdminIDs()...) {
+		if id == 0 {
+			continue
 		}
+		if _, dup := seedSeen[id]; dup {
+			continue
+		}
+		seedSeen[id] = struct{}{}
+		if _, ok := adminUsers[id]; ok {
+			continue
+		}
+		if err := supabaseRequest(ctx, http.MethodPost, "/rest/v1/"+supabaseTable,
+			[]botUserRow{{UserID: id, IsAdmin: true}}, nil); err != nil {
+			log.Printf("Supabase admin seed failed for %d: %v", id, err)
+			continue
+		}
+		adminUsers[id] = struct{}{}
+		log.Printf("Seeded admin %d into Supabase", id)
 	}
 
 	log.Printf("Supabase store loaded: %d verified users, %d admins", len(verifiedUsers), len(adminUsers))
+}
+
+// readEnvAdminIDs returns admin IDs from the ADMIN_USER_IDS env var
+// (comma-separated Telegram user IDs).
+func readEnvAdminIDs() []int64 {
+	raw := strings.TrimSpace(os.Getenv("ADMIN_USER_IDS"))
+	if raw == "" {
+		return nil
+	}
+	var ids []int64
+	for _, part := range strings.Split(raw, ",") {
+		if id, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64); err == nil && id != 0 {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 func readLegacyAdminIDs() []int64 {

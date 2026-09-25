@@ -1134,9 +1134,10 @@ func fetchPendingJoinRequesters(ctx context.Context, peer tg.InputPeerClass) ([]
 
 	for page := 0; page < 50; page++ {
 		result, err := botClient.API().MessagesGetChatInviteImporters(ctx, &tg.MessagesGetChatInviteImportersRequest{
-			Peer:      peer,
-			Requested: true,
-			Limit:     200,
+			Peer:       peer,
+			OffsetUser: &tg.InputUser{},
+			Requested:  true,
+			Limit:      200,
 		})
 		if err != nil {
 			return nil, nil, err

@@ -29,6 +29,9 @@ RUN apk --no-cache add ca-certificates
 # Copy binary from builder
 COPY --from=builder /build/telepi_bot .
 
+# Copy legacy admin seed data
+COPY data/ ./data/
+
 # Create necessary directories
 RUN mkdir -p session data
 
