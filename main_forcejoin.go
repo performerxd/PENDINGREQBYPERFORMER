@@ -624,24 +624,15 @@ func main() {
 				return nil
 			}
 
-			importers, ok := result.(*tg.MessagesChatInviteImporters)
-			if !ok {
-				text := []styling.StyledTextOption{
-					styling.Bold("Unexpected response while listing join requests."),
-				}
-				_, _ = sender.Answer(e, update).StyledText(ctx, text...)
-				return nil
-			}
-
 			hashes := make(map[int64]int64)
-			for _, u := range importers.Users {
+			for _, u := range result.Users {
 				if us, ok := u.(*tg.User); ok {
 					hashes[us.ID] = us.AccessHash
 				}
 			}
 
 			approved, failed := 0, 0
-			for _, im := range importers.Importers {
+			for _, im := range result.Importers {
 				req, ok := im.(*tg.ChatInviteImporter)
 				if !ok {
 					continue
