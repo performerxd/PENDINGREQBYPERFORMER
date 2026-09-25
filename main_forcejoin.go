@@ -1901,6 +1901,10 @@ func collectGroups(ctx context.Context) []groupInfo {
 			if !ok {
 				continue
 			}
+			participants, ok := cf.Participants.(*tg.ChatParticipants)
+			if !ok {
+				continue
+			}
 			// Basic groups: our admin rights come back on the chat object.
 			isAdminChat := false
 			for _, c := range mcf.Chats {
@@ -1915,7 +1919,7 @@ func collectGroups(ctx context.Context) []groupInfo {
 			if !isAdminChat {
 				continue
 			}
-			out = append(out, groupInfo{ID: id, Type: "group", Title: row.Title, Members: cf.ChatParticipantsCount})
+			out = append(out, groupInfo{ID: id, Type: "group", Title: row.Title, Members: participants.ParticipantsCount})
 		}
 	}
 
