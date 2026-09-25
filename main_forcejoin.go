@@ -75,8 +75,8 @@ func findChannel(ctx context.Context) *tg.Channel {
 		// Bots cannot call messages.getDialogs (BOT_METHOD_INVALID). For
 		// channels where the bot is a member/admin, channels.getChannels
 		// accepts access_hash = 0 and returns the full channel incl. hash.
-		result, err := api.ChannelsGetChannels(ctx, &tg.ChannelsGetChannelsRequest{
-			ID: []tg.InputChannelClass{&tg.InputChannel{ChannelID: channelIDEnv, AccessHash: 0}},
+		result, err := api.ChannelsGetChannels(ctx, []tg.InputChannelClass{
+			&tg.InputChannel{ChannelID: channelIDEnv, AccessHash: 0},
 		})
 		if err != nil {
 			log.Printf("Failed to fetch channel %d: %v", channelIDEnv, err)
