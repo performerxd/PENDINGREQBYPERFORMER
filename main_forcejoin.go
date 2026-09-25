@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"math/rand"
@@ -47,6 +48,334 @@ var (
 	authInputPrompt string
 	authInputCh     chan string
 )
+
+// ---------------- i18n: per-user language ----------------
+
+var (
+	langMu     sync.Mutex
+	userLangs  = make(map[int64]string)
+	langLoaded bool
+)
+
+var langFile = filepath.Join("data", "languages.json")
+
+var langNames = map[string]string{
+	"en": "🇬🇧 English",
+	"hi": "🇮🇳 हिंदी",
+	"ar": "🇸🇦 العربية",
+	"es": "🇪🇸 Español",
+	"ru": "🇷🇺 Русский",
+	"pt": "🇧🇷 Português",
+	"id": "🇮🇩 Indonesia",
+	"de": "🇩🇪 Deutsch",
+}
+
+var translations = map[string]map[string]string{
+	"en": {
+		"start_verified":     "Hey %s 👋,\n\nWhat can this bot do?\n\n🤖 I automatically approve new member join requests for channels & groups. Add me as an admin with \"Invite Users via Link\" permission and I will handle the rest!\n\n⚡️ /approveall - approve all pending requests\n\n👨‍💻 Made by PERFORMERXD",
+		"start_unverified":   "Hey %s 👋,\n\nWhat can this bot do?\n\n🤖 I automatically approve new member join requests for channels & groups.\n\n📢 You must join our support channel first to use this bot. Join now and verify your membership!",
+		"accepted_dm":        "❤️ %s has been accepted in %s!\n\nPlease Click \"Im Not A Robot 🤖\" Button To Verify That You Are A Human.",
+		"usage_guide":        "Usage Guide 📖\n\n① Join our private channel\n┆\n② Verify your membership\n┆\n③ Use /broadcast to send messages\n┆\n④ Use /approveall in groups",
+		"verify_complete":    "✅ Verification Complete!\n\nYou are now a verified member. Use /start to access all features.",
+		"verify_not_member":  "❌ You are not a member of our channel yet.\n\nPlease join first, then click verify again.",
+		"approveall_result":  "✅ Approve All Complete 🟢\n\nApproved: %d\nFailed: %d",
+		"approveall_private": "This Command is Only Available For Channel/Group if The Bot is An Admin.",
+		"only_channel":       "Join requests are only supported in channels/supergroups.",
+		"lang_set":           "✅ Language set to English.",
+		"choose_language":    "🌐 Choose your language:",
+	},
+	"hi": {
+		"start_verified":     "नमस्ते %s 👋,\n\nयह बॉट क्या कर सकता है?\n\n🤖 मैं चैनल और ग्रुप की नई सदस्यता रिक्वेस्ट अपने आप अप्रूव करता हूँ। मुझे \"Invite Users via Link\" परमिशन के साथ एडमिन बनाएं और बाकी मैं संभाल लूंगा!\n\n⚡️ /approveall - सभी पेंडिंग रिक्वेस्ट अप्रूव करें\n\n👨‍💻 Made by PERFORMERXD",
+		"start_unverified":   "नमस्ते %s 👋,\n\nयह बॉट क्या कर सकता है?\n\n🤖 मैं चैनल और ग्रुप की नई सदस्यता रिक्वेस्ट अपने आप अप्रूव करता हूँ।\n\n📢 इस बॉट का उपयोग करने के लिए पहले हमारे सपोर्ट चैनल को ज्वाइन करें। अभी ज्वाइन करें और मेंबरशिप वेरीफाई करें!",
+		"accepted_dm":        "❤️ %s को %s में शामिल कर लिया गया!\n\nकृपया \"Im Not A Robot 🤖\" बटन दबाएं और साबित करें कि आप इंसान हैं।",
+		"usage_guide":        "उपयोग गाइड 📖\n\n① हमारे प्राइवेट चैनल को ज्वाइन करें\n┆\n② मेंबरशिप वेरीफाई करें\n┆\n③ /broadcast से सभी को मैसेज भेजें\n┆\n④ ग्रुप/चैनल में /approveall का उपयोग करें",
+		"verify_complete":    "✅ वेरीफिकेशन पूरा हुआ!\n\nअब आप वेरीफाइड सदस्य हैं। सभी फीचर्स के लिए /start दबाएं।",
+		"verify_not_member":  "❌ आप अभी हमारे चैनल के सदस्य नहीं हैं।\n\nकृपया पहले ज्वाइन करें, फिर दोबारा वेरीफाई दबाएं।",
+		"approveall_result":  "✅ सभी रिक्वेस्ट अप्रूव हो गईं 🟢\n\nअप्रूव: %d\nफेल: %d",
+		"approveall_private": "यह कमांड केवल चैनल/ग्रुप में काम करता है जहाँ बॉट एडमिन है।",
+		"only_channel":       "ज्वाइन रिक्वेस्ट केवल चैनल/सुपरग्रुप में सपोर्टेड हैं।",
+		"lang_set":           "✅ भाषा हिंदी सेट हो गई।",
+		"choose_language":    "🌐 अपनी भाषा चुनें:",
+	},
+	"ar": {
+		"start_verified":     "مرحباً %s 👋،\n\nماذا يمكن لهذا البوت أن يفعل؟\n\n🤖 أوافق تلقائياً على طلبات الانضمام الجديدة للقنوات والمجموعات. أضفني كمسؤول بصلاحية \"Invite Users via Link\" وسأتولى الباقي!\n\n⚡️ /approveall - الموافقة على جميع الطلبات المعلقة\n\n👨‍💻 Made by PERFORMERXD",
+		"start_unverified":   "مرحباً %s 👋،\n\nماذا يمكن لهذا البوت أن يفعل؟\n\n🤖 أوافق تلقائياً على طلبات الانضمام الجديدة للقنوات والمجموعات.\n\n📢 يجب عليك الانضمام إلى قناة الدعم أولاً لاستخدام هذا البوت. انضم الآن وتحقق من عضويتك!",
+		"accepted_dm":        "❤️ تم قبول %s في %s!\n\nيرجى الضغط على زر \"Im Not A Robot 🤖\" للتأكيد أنك إنسان.",
+		"usage_guide":        "دليل الاستخدام 📖\n\n① انضم إلى قناتنا الخاصة\n┆\n② تحقق من عضويتك\n┆\n③ استخدم /broadcast للإرسال للجميع\n┆\n④ استخدم /approveall في المجموعات",
+		"verify_complete":    "✅ اكتمل التحقق!\n\nأنت الآن عضو موثّق. اضغط /start للوصول إلى جميع الميزات.",
+		"verify_not_member":  "❌ أنت لست عضواً في قناتنا بعد.\n\nيرجى الانضمام أولاً ثم الضغط على تحقق مرة أخرى.",
+		"approveall_result":  "✅ تمت الموافقة على الجميع 🟢\n\nتمت الموافقة: %d\nفشل: %d",
+		"approveall_private": "هذا الأمر متاح فقط في القنوات/المجموعات حيث البوت مسؤول.",
+		"only_channel":       "طلبات الانضمام مدعومة فقط في القنوات/المجموعات الخارقة.",
+		"lang_set":           "✅ تم تعيين اللغة إلى العربية.",
+		"choose_language":    "🌐 اختر لغتك:",
+	},
+	"es": {
+		"start_verified":     "Hola %s 👋,\n\n¿Qué puede hacer este bot?\n\n🤖 Apruebo automáticamente las nuevas solicitudes de ingreso a canales y grupos. ¡Agrégame como administrador con el permiso \"Invite Users via Link\" y me encargo del resto!\n\n⚡️ /approveall - aprobar todas las solicitudes pendientes\n\n👨‍💻 Made by PERFORMERXD",
+		"start_unverified":   "Hola %s 👋,\n\n¿Qué puede hacer este bot?\n\n🤖 Apruebo automáticamente las nuevas solicitudes de ingreso a canales y grupos.\n\n📢 Debes unirte a nuestro canal de soporte primero para usar este bot. ¡Únete ahora y verifica tu membresía!",
+		"accepted_dm":        "❤️ ¡%s ha sido aceptado en %s!\n\nPor favor pulsa el botón \"Im Not A Robot 🤖\" para verificar que eres humano.",
+		"usage_guide":        "Guía de uso 📖\n\n① Únete a nuestro canal privado\n┆\n② Verifica tu membresía\n┆\n③ Usa /broadcast para enviar mensajes\n┆\n④ Usa /approveall en grupos",
+		"verify_complete":    "✅ ¡Verificación completa!\n\nYa eres miembro verificado. Usa /start para acceder a todas las funciones.",
+		"verify_not_member":  "❌ Aún no eres miembro de nuestro canal.\n\nÚnete primero y pulsa verificar de nuevo.",
+		"approveall_result":  "✅ Todas las solicitudes aprobadas 🟢\n\nAprobadas: %d\nFallidas: %d",
+		"approveall_private": "Este comando solo está disponible en canales/grupos donde el bot es administrador.",
+		"only_channel":       "Las solicitudes de ingreso solo están disponibles en canales/supergrupos.",
+		"lang_set":           "✅ Idioma configurado a Español.",
+		"choose_language":    "🌐 Elige tu idioma:",
+	},
+	"ru": {
+		"start_verified":     "Привет %s 👋,\n\nЧто умеет этот бот?\n\n🤖 Я автоматически одобряю новые заявки на вступление в каналы и группы. Добавьте меня админом с правом \"Invite Users via Link\", и я всё сделаю сам!\n\n⚡️ /approveall - одобрить все заявки\n\n👨‍💻 Made by PERFORMERXD",
+		"start_unverified":   "Привет %s 👋,\n\nЧто умеет этот бот?\n\n🤖 Я автоматически одобряю новые заявки на вступление в каналы и группы.\n\n📢 Сначала вступите в наш канал поддержки, чтобы пользоваться ботом. Вступайте и подтвердите участие!",
+		"accepted_dm":        "❤️ %s принят в %s!\n\nНажмите кнопку \"Im Not A Robot 🤖\", чтобы подтвердить, что вы человек.",
+		"usage_guide":        "Руководство 📖\n\n① Вступите в наш приватный канал\n┆\n② Подтвердите участие\n┆\n③ Используйте /broadcast для рассылки\n┆\n④ Используйте /approveall в группах",
+		"verify_complete":    "✅ Проверка завершена!\n\nВы подтверждённый участник. Используйте /start для доступа ко всем функциям.",
+		"verify_not_member":  "❌ Вы ещё не участник нашего канала.\n\nСначала вступите, затем нажмите проверить снова.",
+		"approveall_result":  "✅ Все заявки одобрены 🟢\n\nОдобрено: %d\nОшибок: %d",
+		"approveall_private": "Эта команда доступна только в каналах/группах, где бот админ.",
+		"only_channel":       "Заявки поддерживаются только в каналах/супергруппах.",
+		"lang_set":           "✅ Язык установлен: Русский.",
+		"choose_language":    "🌐 Выберите язык:",
+	},
+	"pt": {
+		"start_verified":     "Olá %s 👋,\n\nO que este bot pode fazer?\n\n🤖 Eu aprove automaticamente as novas solicitações de entrada em canais e grupos. Adicione-me como admin com a permissão \"Invite Users via Link\" e eu cuidarei do resto!\n\n⚡️ /approveall - aprovar todas as solicitações pendentes\n\n👨‍💻 Made by PERFORMERXD",
+		"start_unverified":   "Olá %s 👋,\n\nO que este bot pode fazer?\n\n🤖 Eu aprove automaticamente as novas solicitações de entrada em canais e grupos.\n\n📢 Você precisa entrar no nosso canal de suporte primeiro para usar este bot. Entre agora e verifique sua membresia!",
+		"accepted_dm":        "❤️ %s foi aceito em %s!\n\nPor favor clique no botão \"Im Not A Robot 🤖\" para provar que você é humano.",
+		"usage_guide":        "Guia de uso 📖\n\n① Entre no nosso canal privado\n┆\n② Verifique sua membresia\n┆\n③ Use /broadcast para enviar mensagens\n┆\n④ Use /approveall em grupos",
+		"verify_complete":    "✅ Verificação concluída!\n\nAgora você é um membro verificado. Use /start para acessar todos os recursos.",
+		"verify_not_member":  "❌ Você ainda não é membro do nosso canal.\n\nEntre primeiro e clique em verificar novamente.",
+		"approveall_result":  "✅ Todas as solicitações aprovadas 🟢\n\nAprovadas: %d\nFalharam: %d",
+		"approveall_private": "Este comando só está disponível em canais/grupos onde o bot é admin.",
+		"only_channel":       "Solicitações de entrada são suportadas apenas em canais/supergrupos.",
+		"lang_set":           "✅ Idioma definido para Português.",
+		"choose_language":    "🌐 Escolha seu idioma:",
+	},
+	"id": {
+		"start_verified":     "Hai %s 👋,\n\nApa yang bisa bot ini lakukan?\n\n🤖 Saya menyetujui permintaan bergabung baru untuk channel & grup secara otomatis. Tambahkan saya sebagai admin dengan izin \"Invite Users via Link\" dan sisanya saya yang urus!\n\n⚡️ /approveall - setujui semua permintaan tertunda\n\n👨‍💻 Made by PERFORMERXD",
+		"start_unverified":   "Hai %s 👋,\n\nApa yang bisa bot ini lakukan?\n\n🤖 Saya menyetujui permintaan bergabung baru untuk channel & grup secara otomatis.\n\n📢 Anda harus bergabung dengan channel dukungan kami dulu untuk menggunakan bot ini. Gabung sekarang dan verifikasi keanggotaan Anda!",
+		"accepted_dm":        "❤️ %s telah diterima di %s!\n\nSilakan klik tombol \"Im Not A Robot 🤖\" untuk membuktikan bahwa Anda manusia.",
+		"usage_guide":        "Panduan 📖\n\n① Bergabung dengan channel privat kami\n┆\n② Verifikasi keanggotaan\n┆\n③ Gunakan /broadcast untuk mengirim pesan\n┆\n④ Gunakan /approveall di grup",
+		"verify_complete":    "✅ Verifikasi selesai!\n\nAnda sekarang anggota terverifikasi. Gunakan /start untuk mengakses semua fitur.",
+		"verify_not_member":  "❌ Anda belum menjadi anggota channel kami.\n\nGabung dulu, lalu klik verifikasi lagi.",
+		"approveall_result":  "✅ Semua permintaan disetujui 🟢\n\nDisetujui: %d\nGagal: %d",
+		"approveall_private": "Perintah ini hanya tersedia di channel/grup tempat bot menjadi admin.",
+		"only_channel":       "Permintaan bergabung hanya didukung di channel/supergroup.",
+		"lang_set":           "✅ Bahasa diatur ke Indonesia.",
+		"choose_language":    "🌐 Pilih bahasa Anda:",
+	},
+	"de": {
+		"start_verified":     "Hallo %s 👋,\n\nWas kann dieser Bot?\n\n🤖 Ich genehmige neue Beitrittsanfragen für Kanäle & Gruppen automatisch. Füge mich als Admin mit der Berechtigung \"Invite Users via Link\" hinzu und ich kümmere mich um den Rest!\n\n⚡️ /approveall - alle ausstehenden Anfragen genehmigen\n\n👨‍💻 Made by PERFORMERXD",
+		"start_unverified":   "Hallo %s 👋,\n\nWas kann dieser Bot?\n\n🤖 Ich genehmige neue Beitrittsanfragen für Kanäle & Gruppen automatisch.\n\n📢 Du musst zuerst unserem Support-Kanal beitreten, um diesen Bot zu nutzen. Tritt jetzt bei und verifiziere deine Mitgliedschaft!",
+		"accepted_dm":        "❤️ %s wurde in %s aufgenommen!\n\nBitte klicke auf \"Im Not A Robot 🤖\", um zu bestätigen, dass du ein Mensch bist.",
+		"usage_guide":        "Anleitung 📖\n\n① Tritt unserem privaten Kanal bei\n┆\n② Verifiziere deine Mitgliedschaft\n┆\n③ Nutze /broadcast für Nachrichten\n┆\n④ Nutze /approveall in Gruppen",
+		"verify_complete":    "✅ Verifizierung abgeschlossen!\n\nDu bist jetzt verifiziertes Mitglied. Nutze /start für alle Funktionen.",
+		"verify_not_member":  "❌ Du bist noch kein Mitglied unseres Kanals.\n\ntritt zuerst bei und klicke dann erneut auf Verifizieren.",
+		"approveall_result":  "✅ Alle Anfragen genehmigt 🟢\n\nGenehmigt: %d\nFehlgeschlagen: %d",
+		"approveall_private": "Dieser Befehl ist nur in Kanälen/Gruppen verfügbar, in denen der Bot Admin ist.",
+		"only_channel":       "Beitrittsanfragen werden nur in Kanälen/Supergruppen unterstützt.",
+		"lang_set":           "✅ Sprache auf Deutsch gesetzt.",
+		"choose_language":    "🌐 Wähle deine Sprache:",
+	},
+}
+
+func loadUserLangs() {
+	langMu.Lock()
+	defer langMu.Unlock()
+	if langLoaded {
+		return
+	}
+	langLoaded = true
+	raw, err := os.ReadFile(langFile)
+	if err != nil {
+		return
+	}
+	var m map[int64]string
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return
+	}
+	for id, l := range m {
+		if _, ok := langNames[l]; ok {
+			userLangs[id] = l
+		}
+	}
+}
+
+func saveUserLangs() {
+	langMu.Lock()
+	defer langMu.Unlock()
+	raw, err := json.Marshal(userLangs)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(langFile), 0o755); err != nil {
+		return
+	}
+	_ = os.WriteFile(langFile, raw, 0o644)
+}
+
+func userLang(id int64) string {
+	loadUserLangs()
+	langMu.Lock()
+	defer langMu.Unlock()
+	if l, ok := userLangs[id]; ok {
+		return l
+	}
+	return "en"
+}
+
+func setUserLang(id int64, lang string) {
+	loadUserLangs()
+	if _, ok := langNames[lang]; !ok {
+		return
+	}
+	langMu.Lock()
+	userLangs[id] = lang
+	langMu.Unlock()
+	saveUserLangs()
+}
+
+// t returns the translated template for the user's language, falling back
+// to English.
+func t(id int64, key string) string {
+	lang := userLang(id)
+	if msgs, ok := translations[lang]; ok {
+		if s, ok := msgs[key]; ok {
+			return s
+		}
+	}
+	return translations["en"][key]
+}
+
+// ---------------- end i18n ----------------
+
+// startScreen builds the translated /start text and buttons for a user.
+func startScreen(ctx context.Context, userID int64, firstName string, verified bool) ([]styling.StyledTextOption, *tg.ReplyInlineMarkup) {
+	if firstName == "" {
+		firstName = "User"
+	}
+
+	var key string
+	if verified {
+		key = "start_verified"
+	} else {
+		key = "start_unverified"
+	}
+	text := []styling.StyledTextOption{
+		styling.Bold(fmt.Sprintf(t(userID, key), firstName)),
+	}
+
+	m := &tg.ReplyInlineMarkup{}
+	if botUsername != "" {
+		m.Rows = append(m.Rows, tg.KeyboardButtonRow{
+			Buttons: []tg.KeyboardButtonClass{
+				&tg.KeyboardButtonURL{
+					Text: "➕ Add To Channel",
+					URL:  fmt.Sprintf("https://t.me/%s?startchannel&admin=change_info+post_messages+edit_messages+delete_messages+invite_users+restrict_members+pin_messages+manage_video_chats+manage_topics+add_admins", botUsername),
+				},
+				&tg.KeyboardButtonURL{
+					Text: "➕ Add To Group",
+					URL:  fmt.Sprintf("https://t.me/%s?startgroup&admin=change_info+post_messages+edit_messages+delete_messages+invite_users+restrict_members+pin_messages+manage_video_chats+manage_topics+add_admins", botUsername),
+				},
+			},
+		})
+	}
+	row2 := []tg.KeyboardButtonClass{
+		&tg.KeyboardButtonURL{
+			Text: "👨‍💻 Developer",
+			URL:  "https://t.me/PERFORMERXD",
+		},
+	}
+	if link := joinURL(ctx); link != "" {
+		row2 = append(row2, &tg.KeyboardButtonURL{
+			Text: "📢 Support Channel",
+			URL:  link,
+		})
+	}
+	m.Rows = append(m.Rows, tg.KeyboardButtonRow{Buttons: row2})
+	m.Rows = append(m.Rows, tg.KeyboardButtonRow{
+		Buttons: []tg.KeyboardButtonClass{
+			&tg.KeyboardButtonCallback{
+				Text: "🌐 Language",
+				Data: []byte("language"),
+			},
+		},
+	})
+	if !verified {
+		m.Rows = append(m.Rows, tg.KeyboardButtonRow{
+			Buttons: []tg.KeyboardButtonClass{
+				&tg.KeyboardButtonCallback{
+					Text: "✅ Verify Membership",
+					Data: []byte("verify_membership"),
+				},
+			},
+		})
+	} else {
+		m.Rows = append(m.Rows, tg.KeyboardButtonRow{
+			Buttons: []tg.KeyboardButtonClass{
+				&tg.KeyboardButtonCallback{
+					Text: "Usage Guide",
+					Data: []byte("usage_guide"),
+				},
+			},
+		})
+	}
+	return text, m
+}
+
+// languageMarkup builds the language selection keyboard.
+func languageMarkup() *tg.ReplyInlineMarkup {
+	m := &tg.ReplyInlineMarkup{}
+	var row []tg.KeyboardButtonClass
+	for code, name := range langNames {
+		row = append(row, &tg.KeyboardButtonCallback{
+			Text: name,
+			Data: []byte("setlang:" + code),
+		})
+		if len(row) == 2 {
+			m.Rows = append(m.Rows, tg.KeyboardButtonRow{Buttons: row})
+			row = nil
+		}
+	}
+	if len(row) > 0 {
+		m.Rows = append(m.Rows, tg.KeyboardButtonRow{Buttons: row})
+	}
+	return m
+}
+
+// sendAcceptanceDM delivers the "accepted in channel" DM with the
+// "Im Not A Robot" button. Sent from the given client session; useDeepLink
+// selects a t.me deep-link button (userbot-sent messages cannot carry bot
+// callbacks) instead of a callback button.
+func sendAcceptanceDM(api *tg.Client, userPeer tg.InputPeerClass, userID int64, channelTitle string, useDeepLink bool) {
+	welcomeText := []styling.StyledTextOption{
+		styling.Bold(fmt.Sprintf(t(userID, "accepted_dm"), "New member", channelTitle)),
+	}
+	welcomeMarkup := &tg.ReplyInlineMarkup{}
+	if useDeepLink && botUsername != "" {
+		welcomeMarkup.Rows = append(welcomeMarkup.Rows, tg.KeyboardButtonRow{
+			Buttons: []tg.KeyboardButtonClass{
+				&tg.KeyboardButtonURL{
+					Text: "Im Not A Robot 🤖",
+					URL:  fmt.Sprintf("https://t.me/%s?start=not_a_robot", botUsername),
+				},
+			},
+		})
+	} else {
+		welcomeMarkup.Rows = append(welcomeMarkup.Rows, tg.KeyboardButtonRow{
+			Buttons: []tg.KeyboardButtonClass{
+				&tg.KeyboardButtonCallback{
+					Text: "Im Not A Robot 🤖",
+					Data: []byte("not_a_robot"),
+				},
+			},
+		})
+	}
+
+	bgCtx := context.Background()
+	s := message.NewSender(api)
+	if _, err := s.To(userPeer).Markup(welcomeMarkup).StyledText(bgCtx, welcomeText...); err != nil {
+		log.Printf("Failed to send acceptance DM to user %d: %v", userID, err)
+	}
+}
 
 // findChannel locates the target channel for whichever client is being used.
 // Access hashes are session-specific, so the bot and the userbot must each
@@ -531,74 +860,9 @@ func main() {
 				firstName = "User"
 			}
 
-			// Check if user is verified
-			if !isVerifiedMember(peerUserID) {
-				// User not verified - show join channel button
-				text := []styling.StyledTextOption{
-					styling.Bold(fmt.Sprintf("Hey %s 👋,\n\nWhat can this bot do?\n\n🤖 I automatically approve new member join requests for channels & groups.\n\n📢 You must join our support channel first to use this bot. Join now and verify your membership!", firstName)),
-				}
-
-				markup := &tg.ReplyInlineMarkup{}
-				if link := joinURL(ctx); link != "" {
-					markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
-						Buttons: []tg.KeyboardButtonClass{
-							&tg.KeyboardButtonURL{
-								Text: "📢 Support Channel",
-								URL:  link,
-							},
-						},
-					})
-				}
-				markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
-					Buttons: []tg.KeyboardButtonClass{
-						&tg.KeyboardButtonCallback{
-							Text: "Verify Membership",
-							Data: []byte("verify_membership"),
-						},
-					},
-				})
-
-				_, err := sender.Answer(e, update).Markup(markup).StyledText(ctx, text...)
-				return err
-			}
-
-			// User is verified - show main menu
-			text := []styling.StyledTextOption{
-				styling.Bold(fmt.Sprintf("Hey %s 👋,\n\nWhat can this bot do?\n\n🤖 I automatically approve new member join requests for channels & groups. Add me as an admin with \"Invite Users via Link\" permission and I will handle the rest!\n\n⚡️ /approveall - approve all pending requests\n\n🎁 1 Free Bot For Free Users\n\n👨‍💻 Made by PERFORMERXD", firstName)),
-			}
-
-			markup := &tg.ReplyInlineMarkup{}
-			supportLink := joinURL(ctx)
-			if supportLink != "" {
-				markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
-					Buttons: []tg.KeyboardButtonClass{
-						&tg.KeyboardButtonURL{
-							Text: "📢 Support Channel",
-							URL:  supportLink,
-						},
-						&tg.KeyboardButtonURL{
-							Text: "👨‍💻 Developer",
-							URL:  "https://t.me/PERFORMERXD",
-						},
-					},
-				})
-				markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
-					Buttons: []tg.KeyboardButtonClass{
-						&tg.KeyboardButtonURL{
-							Text: "🆓 1 Free Bot For Free Users",
-							URL:  supportLink,
-						},
-					},
-				})
-			}
-			markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
-				Buttons: []tg.KeyboardButtonClass{
-					&tg.KeyboardButtonCallback{
-						Text: "Usage Guide",
-						Data: []byte("usage_guide"),
-					},
-				},
-			})
+			// Show the /start screen (force-join gate or main menu).
+			verified := isVerifiedMember(peerUserID)
+			text, markup := startScreen(ctx, peerUserID, firstName, verified)
 
 			_, err := sender.Answer(e, update).Markup(markup).StyledText(ctx, text...)
 			return err
@@ -608,7 +872,7 @@ func main() {
 
 			if _, isPrivate := msg.PeerID.(*tg.PeerUser); isPrivate {
 				text := []styling.StyledTextOption{
-					styling.Bold("This Command is Only Available For Channel/Group if The Bot is An Admin."),
+					styling.Bold(t(peerUserID, "approveall_private")),
 				}
 				_, err := sender.Answer(e, update).StyledText(ctx, text...)
 				return err
@@ -616,24 +880,26 @@ func main() {
 
 			var channelID int64
 			var botChannel tg.InputChannelClass
+			var channelTitle string
 			switch p := msg.PeerID.(type) {
 			case *tg.PeerChannel:
 				channelID = p.ChannelID
 				if ch, found := e.Channels[p.ChannelID]; found {
 					botChannel = &tg.InputChannel{ChannelID: p.ChannelID, AccessHash: ch.AccessHash}
+					channelTitle = ch.Title
 				} else {
 					botChannel = &tg.InputChannel{ChannelID: p.ChannelID}
 				}
 			}
 			if botChannel == nil {
 				text := []styling.StyledTextOption{
-					styling.Bold("Join requests are only supported in channels/supergroups."),
+					styling.Bold(t(peerUserID, "only_channel")),
 				}
 				_, err := sender.Answer(e, update).StyledText(ctx, text...)
 				return err
 			}
 
-			approved, failed, aerr := runApproveAllForChannel(ctx, botChannel, channelID)
+			approved, failed, aerr := runApproveAllForChannel(ctx, botChannel, channelID, channelTitle)
 			if aerr != nil {
 				text := []styling.StyledTextOption{
 					styling.Bold("❌ " + aerr.Error()),
@@ -643,7 +909,7 @@ func main() {
 			}
 
 			text := []styling.StyledTextOption{
-				styling.Bold(fmt.Sprintf("✅ Approve All Complete 🟢\n\nApproved: %d\nFailed: %d", approved, failed)),
+				styling.Bold(fmt.Sprintf(t(peerUserID, "approveall_result"), approved, failed)),
 			}
 			_, err := sender.Answer(e, update).StyledText(ctx, text...)
 			return err
@@ -778,13 +1044,20 @@ func main() {
 			return nil
 		}
 		var botChannel tg.InputChannelClass
+		var channelTitle string
 		if ch, found := e.Channels[p.ChannelID]; found {
 			botChannel = &tg.InputChannel{ChannelID: p.ChannelID, AccessHash: ch.AccessHash}
+			channelTitle = ch.Title
 		} else {
 			botChannel = &tg.InputChannel{ChannelID: p.ChannelID}
 		}
 
-		approved, failed, aerr := runApproveAllForChannel(ctx, botChannel, p.ChannelID)
+		var senderID int64
+		if fu, ok := msg.FromID.(*tg.PeerUser); ok {
+			senderID = fu.UserID
+		}
+
+		approved, failed, aerr := runApproveAllForChannel(ctx, botChannel, p.ChannelID, channelTitle)
 		if aerr != nil {
 			text := []styling.StyledTextOption{
 				styling.Bold("❌ " + aerr.Error()),
@@ -794,7 +1067,7 @@ func main() {
 		}
 
 		text := []styling.StyledTextOption{
-			styling.Bold(fmt.Sprintf("✅ Approve All Complete 🟢\n\nApproved: %d\nFailed: %d", approved, failed)),
+			styling.Bold(fmt.Sprintf(t(senderID, "approveall_result"), approved, failed)),
 		}
 		_, _ = sender.To(&tg.InputPeerChannel{ChannelID: p.ChannelID}).StyledText(ctx, text...)
 		return nil
@@ -838,45 +1111,14 @@ func main() {
 		// Growth loop: DM the approved user with an "Im Not A Robot" button.
 		// Clicking it runs /start (the force-join gate) - turning every
 		// approved member into a new bot user.
-		if botUsername != "" {
+		if userPeer := user.AsInputPeer(); botUsername != "" {
 			var channelTitle string
 			if p, ok := update.Peer.(*tg.PeerChannel); ok {
 				if ch, found := e.Channels[p.ChannelID]; found {
 					channelTitle = ch.Title
 				}
 			}
-			firstName := "New member"
-			var userPeer tg.InputPeerClass
-			if user, found := e.Users[update.UserID]; found {
-				if user.FirstName != "" {
-					firstName = user.FirstName
-				}
-				userPeer = user.AsInputPeer()
-			}
-
-			if userPeer != nil {
-				welcomeText := []styling.StyledTextOption{
-					styling.Bold(fmt.Sprintf("❤️ %s has been accepted in %s!\n\nPlease Click \"Im Not A Robot 🤖\" Button To Verify That You Are A Human.", firstName, channelTitle)),
-				}
-				welcomeMarkup := &tg.ReplyInlineMarkup{
-					Rows: []tg.KeyboardButtonRow{
-						{
-							Buttons: []tg.KeyboardButtonClass{
-								&tg.KeyboardButtonCallback{
-									Text: "Im Not A Robot 🤖",
-									Data: []byte("not_a_robot"),
-								},
-							},
-						},
-					},
-				}
-
-				bgCtx := context.Background()
-				welcomeSender := message.NewSender(botClient.API())
-				if _, err := welcomeSender.To(userPeer).Markup(welcomeMarkup).StyledText(bgCtx, welcomeText...); err != nil {
-					log.Printf("Failed to send acceptance DM to user %d: %v", update.UserID, err)
-				}
-			}
+			sendAcceptanceDM(botClient.API(), userPeer, update.UserID, channelTitle, false)
 		}
 		return nil
 	})
@@ -898,7 +1140,7 @@ func main() {
 
 		} else if data == "usage_guide" {
 			text = []styling.StyledTextOption{
-				styling.Bold("Usage Guide 📖\n\n① Join our private channel\n┆\n② Verify your membership\n┆\n③ Use /broadcast to send messages\n┆\n④ Use /approveall in groups"),
+				styling.Bold(t(update.UserID, "usage_guide")),
 			}
 			markup = &tg.ReplyInlineMarkup{
 				Rows: []tg.KeyboardButtonRow{
@@ -919,69 +1161,23 @@ func main() {
 			if user, found := e.Users[update.UserID]; found {
 				firstName = user.FirstName
 			}
-			if firstName == "" {
-				firstName = "User"
-			}
+			verified := isVerifiedMember(update.UserID)
+			text, markup = startScreen(ctx, update.UserID, firstName, verified)
 
-			if isVerifiedMember(update.UserID) {
-				text = []styling.StyledTextOption{
-					styling.Bold(fmt.Sprintf("Hey %s 👋,\n\nWhat can this bot do?\n\n🤖 I automatically approve new member join requests for channels & groups. Add me as an admin with \"Invite Users via Link\" permission and I will handle the rest!\n\n⚡️ /approveall - approve all pending requests\n\n🎁 1 Free Bot For Free Users\n\n👨‍💻 Made by PERFORMERXD", firstName)),
-				}
-				markup = &tg.ReplyInlineMarkup{}
-				if supportLink := joinURL(ctx); supportLink != "" {
-					markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
-						Buttons: []tg.KeyboardButtonClass{
-							&tg.KeyboardButtonURL{
-								Text: "📢 Support Channel",
-								URL:  supportLink,
-							},
-							&tg.KeyboardButtonURL{
-								Text: "👨‍💻 Developer",
-								URL:  "https://t.me/PERFORMERXD",
-							},
-						},
-					})
-					markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
-						Buttons: []tg.KeyboardButtonClass{
-							&tg.KeyboardButtonURL{
-								Text: "🆓 1 Free Bot For Free Users",
-								URL:  supportLink,
-							},
-						},
-					})
-				}
-				markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
-					Buttons: []tg.KeyboardButtonClass{
-						&tg.KeyboardButtonCallback{
-							Text: "Usage Guide",
-							Data: []byte("usage_guide"),
-						},
-					},
-				})
-			} else {
-				text = []styling.StyledTextOption{
-					styling.Bold(fmt.Sprintf("Hey %s 👋,\n\nWhat can this bot do?\n\n🤖 I automatically approve new member join requests for channels & groups.\n\n📢 You must join our support channel first to use this bot. Join now and verify your membership!", firstName)),
-				}
-				markup = &tg.ReplyInlineMarkup{}
-				if link := joinURL(ctx); link != "" {
-					markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
-						Buttons: []tg.KeyboardButtonClass{
-							&tg.KeyboardButtonURL{
-								Text: "📢 Support Channel",
-								URL:  link,
-							},
-						},
-					})
-				}
-				markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
-					Buttons: []tg.KeyboardButtonClass{
-						&tg.KeyboardButtonCallback{
-							Text: "✅ Verify Membership",
-							Data: []byte("verify_membership"),
-						},
-					},
-				})
+		} else if data == "language" {
+			text = []styling.StyledTextOption{
+				styling.Bold(t(update.UserID, "choose_language")),
 			}
+			markup = languageMarkup()
+
+		} else if strings.HasPrefix(data, "setlang:") {
+			code := strings.TrimPrefix(data, "setlang:")
+			setUserLang(update.UserID, code)
+			var firstName string
+			if user, found := e.Users[update.UserID]; found {
+				firstName = user.FirstName
+			}
+			text, markup = startScreen(ctx, update.UserID, firstName, isVerifiedMember(update.UserID))
 
 		} else if data == "cancel_broadcast" {
 			adminOK := isAdmin(update.UserID)
@@ -1002,44 +1198,7 @@ func main() {
 			if user, found := e.Users[update.UserID]; found {
 				firstName = user.FirstName
 			}
-			if firstName == "" {
-				firstName = "User"
-			}
-
-			text = []styling.StyledTextOption{
-				styling.Bold(fmt.Sprintf("Hey %s 👋,\n\nWhat can this bot do?\n\n🤖 I automatically approve new member join requests for channels & groups. Add me as an admin with \"Invite Users via Link\" permission and I will handle the rest!\n\n⚡️ /approveall - approve all pending requests\n\n🎁 1 Free Bot For Free Users\n\n👨‍💻 Made by PERFORMERXD", firstName)),
-			}
-			markup = &tg.ReplyInlineMarkup{}
-			if supportLink := joinURL(ctx); supportLink != "" {
-				markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
-					Buttons: []tg.KeyboardButtonClass{
-						&tg.KeyboardButtonURL{
-							Text: "📢 Support Channel",
-							URL:  supportLink,
-						},
-						&tg.KeyboardButtonURL{
-							Text: "👨‍💻 Developer",
-							URL:  "https://t.me/PERFORMERXD",
-						},
-					},
-				})
-				markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
-					Buttons: []tg.KeyboardButtonClass{
-						&tg.KeyboardButtonURL{
-							Text: "🆓 1 Free Bot For Free Users",
-							URL:  supportLink,
-						},
-					},
-				})
-			}
-			markup.Rows = append(markup.Rows, tg.KeyboardButtonRow{
-				Buttons: []tg.KeyboardButtonClass{
-					&tg.KeyboardButtonCallback{
-						Text: "Usage Guide",
-						Data: []byte("usage_guide"),
-					},
-				},
-			})
+			text, markup = startScreen(ctx, update.UserID, firstName, isVerifiedMember(update.UserID))
 
 		} else {
 			return nil
@@ -1200,7 +1359,7 @@ func verifyUserMembership(ctx context.Context, e tg.Entities, userID int64) {
 		markUserVerified(userID)
 
 		text := []styling.StyledTextOption{
-			styling.Bold("✅ Verification Complete!\n\nYou are now a verified member. Use /start to access all features."),
+			styling.Bold(t(userID, "verify_complete")),
 		}
 		_, _ = sender.To(inputPeer).StyledText(bgCtx, text...)
 		return
@@ -1209,7 +1368,7 @@ func verifyUserMembership(ctx context.Context, e tg.Entities, userID int64) {
 	log.Printf("Membership check failed for user %d: %v", userID, err)
 
 	text := []styling.StyledTextOption{
-		styling.Bold("❌ You are not a member of our channel yet.\n\nPlease join first, then click verify again."),
+		styling.Bold(t(userID, "verify_not_member")),
 	}
 	_, _ = sender.To(inputPeer).StyledText(bgCtx, text...)
 }
@@ -1332,40 +1491,52 @@ func refreshUserbotPeers(ctx context.Context) bool {
 // rights with "Invite Users", the userbot lists and approves everything, and
 // finally leaves the channel again. Brand-new requests don't need this -
 // the bot approves those directly from updateBotChatInviteRequester.
-func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClass, channelID int64) (int, int, error) {
+func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClass, channelID int64, channelTitle string) (int, int, error) {
 	if userbotClient == nil || userbotUser == nil {
 		return 0, 0, fmt.Errorf("the userbot is not logged in yet - wait for the login to finish and run /approveall again")
 	}
 	botAPI := botClient.API()
-
-	// Fast path: the userbot account can already see the channel (e.g. it
-	// belongs to the channel owner) - no invite or promotion needed.
-	var ubPeer tg.InputPeerClass
-	if p := userbotLookupChannel(ctx, channelID, true); p != nil {
-		ubPeer = p
+	if channelTitle == "" {
+		channelTitle = "the channel"
 	}
 
-	// Otherwise the bot pulls its companion userbot in: add it to the
-	// channel and grant it admin rights with "Invite Users" so it can list
-	// the pending queue.
-	if ubPeer == nil {
-		// Resolve the userbot user with the bot's session (access hashes
-		// are session-specific).
-		res, err := botAPI.ContactsResolveUsername(ctx, userbotUser.Username)
-		if err != nil {
-			return 0, 0, fmt.Errorf("resolve @%s: %w", userbotUser.Username, err)
+	// Resolve the userbot user with the bot's session (access hashes are
+	// session-specific).
+	res, err := botAPI.ContactsResolveUsername(ctx, userbotUser.Username)
+	if err != nil {
+		return 0, 0, fmt.Errorf("resolve @%s: %w", userbotUser.Username, err)
+	}
+	var ubUser *tg.User
+	for _, u := range res.Users {
+		if us, ok := u.(*tg.User); ok && us.ID == userbotUser.ID {
+			ubUser = us
 		}
-		var ubUser *tg.User
-		for _, u := range res.Users {
-			if us, ok := u.(*tg.User); ok && us.ID == userbotUser.ID {
-				ubUser = us
-			}
-		}
-		if ubUser == nil {
-			return 0, 0, fmt.Errorf("could not resolve @%s", userbotUser.Username)
-		}
-		ubInput := &tg.InputUser{UserID: ubUser.ID, AccessHash: ubUser.AccessHash}
+	}
+	if ubUser == nil {
+		return 0, 0, fmt.Errorf("could not resolve @%s", userbotUser.Username)
+	}
+	ubInput := &tg.InputUser{UserID: ubUser.ID, AccessHash: ubUser.AccessHash}
 
+	// Step 1: if the userbot can already see the channel, try listing
+	// directly (covers the channel-owner case). If listing fails, the
+	// userbot is a member but not an admin - fall through to the promote
+	// path below.
+	var ubPeer tg.InputPeerClass
+	var importers []tg.ChatInviteImporter
+	var hashes map[int64]int64
+	listed := false
+
+	if p := userbotLookupChannel(ctx, channelID, true); p != nil {
+		imps, hs, lerr := fetchPendingJoinRequestersWith(ctx, userbotClient.API(), p)
+		if lerr == nil {
+			ubPeer, importers, hashes, listed = p, imps, hs, true
+		}
+	}
+
+	// Step 2: the bot pulls its companion userbot in - add it to the
+	// channel and grant admin rights with "Invite Users" so it can list
+	// the pending queue.
+	if !listed {
 		if _, err := botAPI.ChannelsInviteToChannel(ctx, &tg.ChannelsInviteToChannelRequest{
 			Channel: botChannel,
 			Users:   []tg.InputUserClass{ubInput},
@@ -1381,8 +1552,11 @@ func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClas
 			UserID:      ubInput,
 			AdminRights: tg.ChatAdminRights{InviteUsers: true},
 		}); err != nil {
-			// Non-fatal: if the userbot account already holds the rights,
-			// listing works anyway.
+			if strings.Contains(err.Error(), "BOT_CHANNELS_NA") ||
+				strings.Contains(err.Error(), "CHAT_ADMIN_INVITE_REQUIRED") ||
+				strings.Contains(err.Error(), "CHAT_ADMIN_NEEDED") {
+				return 0, 0, fmt.Errorf("the bot needs the 'Add Admins' right in this channel to promote the approver (@%s). Re-add the bot as admin with 'Add Admins' enabled, then run /approveall again", userbotUser.Username)
+			}
 			log.Printf("Promote @%s failed (continuing): %v", userbotUser.Username, err)
 		}
 
@@ -1400,11 +1574,14 @@ func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClas
 		}
 	}
 
-	importers, hashes, err := fetchPendingJoinRequestersWith(ctx, userbotClient.API(), ubPeer)
-	if err != nil {
-		return 0, 0, fmt.Errorf("list join requests: %w\nMake sure @%s has admin rights with 'Invite Users' in this channel", err, userbotUser.Username)
+	if !listed {
+		imps, hs, lerr := fetchPendingJoinRequestersWith(ctx, userbotClient.API(), ubPeer)
+		if lerr != nil {
+			return 0, 0, fmt.Errorf("list join requests: %w\nMake sure @%s has admin rights with 'Invite Users' in this channel", lerr, userbotUser.Username)
+		}
+		importers, hashes = imps, hs
 	}
-	approved, failed := approveJoiners(ctx, userbotClient.API(), ubPeer, importers, hashes)
+	approved, failed := approveJoiners(ctx, userbotClient.API(), ubPeer, importers, hashes, channelTitle)
 
 	// Clean up: the userbot leaves the channel again (channel owners cannot
 	// leave - ignore that error).
@@ -1417,8 +1594,11 @@ func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClas
 	return approved, failed, nil
 }
 
-// approveJoiners approves every listed join requester via the given client.
-func approveJoiners(ctx context.Context, api *tg.Client, peer tg.InputPeerClass, importers []tg.ChatInviteImporter, hashes map[int64]int64) (approved, failed int) {
+// approveJoiners approves every listed join requester via the given client
+// and sends each approved user the acceptance DM with the "Im Not A Robot"
+// deep-link button (the DM comes from the listing session - the userbot -
+// which holds the requester access hashes).
+func approveJoiners(ctx context.Context, api *tg.Client, peer tg.InputPeerClass, importers []tg.ChatInviteImporter, hashes map[int64]int64, channelTitle string) (approved, failed int) {
 	for _, req := range importers {
 		if _, err := api.MessagesHideChatJoinRequest(ctx, &tg.MessagesHideChatJoinRequestRequest{
 			Peer:     peer,
@@ -1431,6 +1611,9 @@ func approveJoiners(ctx context.Context, api *tg.Client, peer tg.InputPeerClass,
 		}
 		markUserVerified(req.UserID)
 		approved++
+		if p := (&tg.InputPeerUser{UserID: req.UserID, AccessHash: hashes[req.UserID]}); p.UserID != 0 {
+			sendAcceptanceDM(api, p, req.UserID, channelTitle, true)
+		}
 	}
 	return approved, failed
 }
