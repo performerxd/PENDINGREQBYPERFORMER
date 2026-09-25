@@ -75,7 +75,7 @@ var translations = map[string]map[string]string{
 		"start_verified":     "Hey %s 👋,\n\nWhat can this bot do?\n\n🤖 I automatically approve new member join requests for channels & groups. Add me as an admin with \"Invite Users via Link\" permission and I will handle the rest!\n\n⚡️ /approveall - approve all pending requests\n\n👨‍💻 Made by PERFORMERXD",
 		"start_unverified":   "Hey %s 👋,\n\nWhat can this bot do?\n\n🤖 I automatically approve new member join requests for channels & groups.\n\n📢 You must join our support channel first to use this bot. Join now and verify your membership!",
 		"accepted_dm":        "❤️ %s has been accepted in %s!\n\nPlease Click \"Im Not A Robot 🤖\" Button To Verify That You Are A Human.",
-		"usage_guide":        "Usage Guide 📖\n\n① Join our private channel\n┆\n② Verify your membership\n┆\n③ Use /broadcast to send messages\n┆\n④ Use /approveall in groups",
+		"usage_guide":        "Usage Guide 📖\n\n① Add me to your channel/group as an admin\n┆\n② Give me the \"Invite Users via Link\" permission\n┆\n③ I will auto-approve every new join request\n┆\n④ Send /approveall in the channel/group to approve all pending requests\n┆\n⑤ Use /broadcast to message all your users\n┆\n⑥ Use /language to change your language",
 		"verify_complete":    "✅ Verification Complete!\n\nYou are now a verified member. Use /start to access all features.",
 		"verify_not_member":  "❌ You are not a member of our channel yet.\n\nPlease join first, then click verify again.",
 		"approveall_result":  "✅ Approve All Complete 🟢\n\nApproved: %d\nFailed: %d",
@@ -345,7 +345,7 @@ func languageMarkup() *tg.ReplyInlineMarkup {
 // "Im Not A Robot" button. Sent from the given client session; useDeepLink
 // selects a t.me deep-link button (userbot-sent messages cannot carry bot
 // callbacks) instead of a callback button.
-func sendAcceptanceDM(api *tg.Client, userPeer tg.InputPeerClass, userID int64, channelTitle string, useDeepLink bool) {
+func sendAcceptanceDM(api *tg.Client, userPeer tg.InputPeerClass, userID int64, channelTitle string, useDeepLink bool) error {
 	welcomeText := []styling.StyledTextOption{
 		styling.Bold(fmt.Sprintf(t(userID, "accepted_dm"), "New member", channelTitle)),
 	}
@@ -372,9 +372,11 @@ func sendAcceptanceDM(api *tg.Client, userPeer tg.InputPeerClass, userID int64, 
 
 	bgCtx := context.Background()
 	s := message.NewSender(api)
-	if _, err := s.To(userPeer).Markup(welcomeMarkup).StyledText(bgCtx, welcomeText...); err != nil {
+	_, err := s.To(userPeer).Markup(welcomeMarkup).StyledText(bgCtx, welcomeText...)
+	if err != nil {
 		log.Printf("Failed to send acceptance DM to user %d: %v", userID, err)
 	}
+	return err
 }
 
 // findChannel locates the target channel for whichever client is being used.
@@ -1082,6 +1084,9 @@ func main() {
 		if !found {
 			return nil
 		}
+		// Remember the requester's bot-session peer so /approveall can DM
+		// them from the bot later.
+		trackUserPeer(e, update.UserID)
 
 		var peer tg.InputPeerClass
 		switch p := update.Peer.(type) {
@@ -1547,17 +1552,14 @@ func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClas
 			}
 		}
 		time.Sleep(2 * time.Second)
+		// Telegram does not allow bots to grant admin rights at all
+		// (BOT_CHANNELS_NA), so promotion must be done by a human admin.
 		if _, err := botAPI.ChannelsEditAdmin(ctx, &tg.ChannelsEditAdminRequest{
 			Channel:     botChannel,
 			UserID:      ubInput,
 			AdminRights: tg.ChatAdminRights{InviteUsers: true},
 		}); err != nil {
-			if strings.Contains(err.Error(), "BOT_CHANNELS_NA") ||
-				strings.Contains(err.Error(), "CHAT_ADMIN_INVITE_REQUIRED") ||
-				strings.Contains(err.Error(), "CHAT_ADMIN_NEEDED") {
-				return 0, 0, fmt.Errorf("the bot needs the 'Add Admins' right in this channel to promote the approver (@%s). Re-add the bot as admin with 'Add Admins' enabled, then run /approveall again", userbotUser.Username)
-			}
-			log.Printf("Promote @%s failed (continuing): %v", userbotUser.Username, err)
+			return 0, 0, fmt.Errorf("@%s was added to the channel, but Telegram does not allow bots to grant admin rights. Please make @%s an admin of this channel with the 'Invite Users' permission (one time only), then run /approveall again", userbotUser.Username, userbotUser.Username)
 		}
 
 		// Give the userbot's session a moment to see the new channel,
@@ -1611,8 +1613,22 @@ func approveJoiners(ctx context.Context, api *tg.Client, peer tg.InputPeerClass,
 		}
 		markUserVerified(req.UserID)
 		approved++
-		if p := (&tg.InputPeerUser{UserID: req.UserID, AccessHash: hashes[req.UserID]}); p.UserID != 0 {
-			sendAcceptanceDM(api, p, req.UserID, channelTitle, true)
+		// Send the acceptance DM from the BOT (not the userbot) whenever
+		// the bot knows this user's session hash; fall back to the
+		// userbot deep-link DM only for users the bot has never seen.
+		sentByBot := false
+		trackMu.Lock()
+		botPeer := userPeers[req.UserID]
+		trackMu.Unlock()
+		if botPeer != nil {
+			if err := sendAcceptanceDM(botClient.API(), botPeer, req.UserID, channelTitle, false); err == nil {
+				sentByBot = true
+			}
+		}
+		if !sentByBot {
+			if p := (&tg.InputPeerUser{UserID: req.UserID, AccessHash: hashes[req.UserID]}); p.UserID != 0 {
+				sendAcceptanceDM(api, p, req.UserID, channelTitle, true)
+			}
 		}
 	}
 	return approved, failed
