@@ -318,38 +318,41 @@ func waitForAuthInput(kind string) (string, error) {
 }
 
 // deliverAuthInput feeds "/code <value>" or "/password <value>" sent by an
-// admin into a pending login flow. Returns true when the message was consumed.
-func deliverAuthInput(text string, senderID int64) bool {
+// admin into a pending login flow. Returns whether the message belongs to the
+// login flow plus feedback text to show the sender.
+func deliverAuthInput(text string, senderID int64) (bool, string) {
+	fields := strings.Fields(strings.TrimSpace(text))
+	if len(fields) != 2 || (fields[0] != "/code" && fields[0] != "/password") {
+		return false, ""
+	}
+
 	authInputMu.Lock()
 	defer authInputMu.Unlock()
 	if authInputCh == nil {
-		return false
+		return true, "No userbot login is in progress right now. Deploy the bot or wait for the login prompt, then resend."
 	}
 	if senderID == 0 || !isAdmin(senderID) {
-		return false
-	}
-
-	fields := strings.Fields(strings.TrimSpace(text))
-	if len(fields) != 2 {
-		return false
+		return true, fmt.Sprintf("Only bot admins can submit the login %s. Your ID (%d) is not in the admin list.", authInputPrompt, senderID)
 	}
 	if fields[0] != "/"+authInputPrompt {
-		return false
+		return true, fmt.Sprintf("The bot is currently waiting for the login %s. Send it as: /%s <value>", authInputPrompt, authInputPrompt)
 	}
 
 	select {
 	case authInputCh <- fields[1]:
 	default:
-		return false
+		return true, "Login is already being processed. Try again in a moment."
 	}
 	close(authInputCh)
 	authInputCh = nil
 	authInputPrompt = ""
-	return true
+	return true, "✅ Received. Continuing userbot login..."
 }
 
 // notifyAdminsAuthPending tells every admin what the bot is waiting for.
 func notifyAdminsAuthPending(kind string) {
+	log.Printf("Userbot login: waiting for %s. Send /%s <value> to the bot in chat.", kind, kind)
+
 	storeMutex.Lock()
 	admins := make([]int64, 0, len(adminUsers))
 	for id := range adminUsers {
@@ -363,13 +366,21 @@ func notifyAdminsAuthPending(kind string) {
 	}
 
 	for _, id := range admins {
+		trackMu.Lock()
+		peer := userPeers[id]
+		trackMu.Unlock()
+		var dst tg.InputPeerClass = &tg.InputPeerUser{UserID: id}
+		if peer != nil {
+			dst = peer
+		}
+
 		sender := message.NewSender(botClient.API())
 		text := []styling.StyledTextOption{
-			styling.Bold(fmt.Sprintf("🔐 Userbot login in progress.\n\nTelegram sent you a login %s. Send it here as:\n/%s <value>", kind, kind)),
+			styling.Bold(fmt.Sprintf("🔐 Userbot login in progress.\n\nTelegram sent you a login %s (check chat 777000). Send it here as:\n/%s <value>", kind, kind)),
 		}
 		var err error
 		for attempt := 0; attempt < 3; attempt++ {
-			if _, err = sender.To(&tg.InputPeerUser{UserID: id}).StyledText(context.Background(), text...); err == nil {
+			if _, err = sender.To(dst).StyledText(context.Background(), text...); err == nil {
 				break
 			}
 			time.Sleep(2 * time.Second)
@@ -390,11 +401,19 @@ func notifyAdminsUserbotLogin(username string) {
 	storeMutex.Unlock()
 
 	for _, id := range admins {
+		trackMu.Lock()
+		peer := userPeers[id]
+		trackMu.Unlock()
+		var dst tg.InputPeerClass = &tg.InputPeerUser{UserID: id}
+		if peer != nil {
+			dst = peer
+		}
+
 		sender := message.NewSender(botClient.API())
 		text := []styling.StyledTextOption{
 			styling.Bold(fmt.Sprintf("🤖 Userbot logged in successfully as @%s.", username)),
 		}
-		_, _ = sender.To(&tg.InputPeerUser{UserID: id}).StyledText(context.Background(), text...)
+		_, _ = sender.To(dst).StyledText(context.Background(), text...)
 	}
 }
 
@@ -490,10 +509,11 @@ func main() {
 		trackChat(e, msg.PeerID)
 
 		// Feed login credentials to the pending userbot auth flow, if any.
-		if deliverAuthInput(msg.Message, peerUserID) {
+		trackUserPeer(e, peerUserID)
+		if handled, feedback := deliverAuthInput(msg.Message, peerUserID); handled {
 			sender := message.NewSender(botClient.API())
 			text := []styling.StyledTextOption{
-				styling.Bold("✅ Received. Continuing userbot login..."),
+				styling.Bold(feedback),
 			}
 			_, _ = sender.To(&tg.InputPeerUser{UserID: peerUserID}).StyledText(ctx, text...)
 			return nil
@@ -1062,7 +1082,24 @@ func verifyUserMembership(ctx context.Context, e tg.Entities, userID int64) {
 var (
 	trackMu      sync.Mutex
 	trackedChats = make(map[int64]tg.InputPeerClass)
+	userPeers    = make(map[int64]*tg.InputPeerUser)
 )
+
+// trackUserPeer remembers each user's InputPeer (with access hash) so the
+// bot can proactively message them - required by Telegram, a bare
+// InputPeerUser without a hash fails with PEER_ID_INVALID.
+func trackUserPeer(e tg.Entities, userID int64) {
+	if userID == 0 {
+		return
+	}
+	u, ok := e.Users[userID]
+	if !ok {
+		return
+	}
+	trackMu.Lock()
+	userPeers[userID] = &tg.InputPeerUser{UserID: u.ID, AccessHash: u.AccessHash}
+	trackMu.Unlock()
+}
 
 func trackChat(e tg.Entities, peerID tg.PeerClass) {
 	var id int64
@@ -1128,6 +1165,27 @@ func fetchPendingJoinRequesters(ctx context.Context, peer tg.InputPeerClass) ([]
 	return all, hashes, nil
 }
 
+// logSweepErr logs auto-sweeper failures at most once per unique message
+// per 10 minutes, so root causes are visible without spamming the logs.
+var (
+	sweepErrMu     sync.Mutex
+	lastSweepErr   string
+	lastSweepErrAt time.Time
+)
+
+func logSweepErr(err error) {
+	sweepErrMu.Lock()
+	defer sweepErrMu.Unlock()
+	msg := err.Error()
+	now := time.Now()
+	if msg == lastSweepErr && now.Sub(lastSweepErrAt) < 10*time.Minute {
+		return
+	}
+	lastSweepErr = msg
+	lastSweepErrAt = now
+	log.Printf("Join-request auto-approve: %v", err)
+}
+
 // autoApproveJoinRequests approves every pending join request in the target
 // channel and in every tracked chat, marking approved users as verified. It
 // runs periodically from a background goroutine and is a no-op while the bot
@@ -1153,8 +1211,8 @@ func autoApproveJoinRequests() {
 		importers, hashes, err := fetchPendingJoinRequesters(bgCtx, peer)
 		if err != nil {
 			// Expected while not connected or if the bot lacks invite
-			// rights; /approveall reports this error explicitly when run
-			// manually.
+			// rights; log rate-limited so the root cause is visible.
+			logSweepErr(err)
 			continue
 		}
 
