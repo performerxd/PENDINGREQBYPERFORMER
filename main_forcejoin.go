@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand"
@@ -559,6 +560,80 @@ func isVerifiedMember(userID int64) bool {
 	return exists
 }
 
+// isUserInForceChannel checks live whether the user is currently a member of
+// the force-join channel (CHANNEL_ID).
+func isUserInForceChannel(ctx context.Context, userID int64) bool {
+	if channelIDEnv == 0 || botClient == nil {
+		return false
+	}
+	bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	c := findChannelFor(bgCtx, botClient.API())
+	if c == nil {
+		return false
+	}
+
+	participant := &tg.InputPeerUser{UserID: userID}
+	if p := lookupUserPeer(userID); p != nil {
+		if pu, ok := p.(*tg.InputPeerUser); ok {
+			participant = pu
+		}
+	}
+
+	_, err := botClient.API().ChannelsGetParticipant(bgCtx, &tg.ChannelsGetParticipantRequest{
+		Channel: &tg.InputChannel{
+			ChannelID:  c.ID,
+			AccessHash: c.AccessHash,
+		},
+		Participant: participant,
+	})
+	return err == nil
+}
+
+// resolveVerified returns true only when the user is actually allowed to use
+// the bot: previously verified, or currently a member of the force-join
+// channel (checked live on every /start). Force join therefore always shows
+// until the user has joined the channel.
+func resolveVerified(ctx context.Context, userID int64) bool {
+	if isVerifiedMember(userID) {
+		return true
+	}
+	if isUserInForceChannel(ctx, userID) {
+		markUserVerified(userID)
+		return true
+	}
+	return false
+}
+
+// promoteNeededError marks an /approveall failure caused by the userbot not
+// being an admin, so the reply can carry Tutorial / Promote buttons.
+type promoteNeededError struct{ err error }
+
+func (p *promoteNeededError) Error() string { return p.err.Error() }
+
+// promoteErrorMarkup builds the two inline buttons shown when the userbot
+// still needs to be promoted: Tutorial and the userbot promotion link.
+func promoteErrorMarkup() *tg.ReplyInlineMarkup {
+	m := &tg.ReplyInlineMarkup{}
+	var row []tg.KeyboardButtonClass
+	if u := os.Getenv("TUTORIAL_URL"); u != "" {
+		row = append(row, &tg.KeyboardButtonURL{Text: "📘 Tutorial", URL: u})
+	} else if link := joinURL(context.Background()); link != "" {
+		row = append(row, &tg.KeyboardButtonURL{Text: "📘 Tutorial", URL: link})
+	}
+	if userbotUser != nil && userbotUser.Username != "" {
+		row = append(row, &tg.KeyboardButtonURL{
+			Text: "➕ Promote Userbot",
+			URL:  "https://t.me/" + userbotUser.Username,
+		})
+	}
+	if len(row) > 0 {
+		m.Rows = append(m.Rows, tg.KeyboardButtonRow{Buttons: row})
+	}
+	return m
+}
+
 func markUserVerified(userID int64) {
 	userFileMutex.Lock()
 	defer userFileMutex.Unlock()
@@ -889,7 +964,7 @@ func main() {
 			}
 
 			// Show the /start screen (force-join gate or main menu).
-			verified := isVerifiedMember(peerUserID)
+			verified := resolveVerified(ctx, peerUserID)
 			text, markup := startScreen(ctx, peerUserID, firstName, verified)
 
 			_, err := sender.Answer(e, update).Markup(markup).StyledText(ctx, text...)
@@ -936,7 +1011,12 @@ func main() {
 				text := []styling.StyledTextOption{
 					styling.Bold("❌ " + aerr.Error()),
 				}
-				_, _ = sender.Answer(e, update).StyledText(ctx, text...)
+				var pErr *promoteNeededError
+				if errors.As(aerr, &pErr) {
+					_, _ = sender.Answer(e, update).Markup(promoteErrorMarkup()).StyledText(ctx, text...)
+				} else {
+					_, _ = sender.Answer(e, update).StyledText(ctx, text...)
+				}
 				return nil
 			}
 
@@ -1058,29 +1138,28 @@ func main() {
 			return sendID("❌ Could not extract the ID.")
 
 		} else if strings.HasPrefix(msg.Message, "/stats") {
-			if peerUserID != 0 && isAdmin(peerUserID) {
-				userFileMutex.Lock()
-				if verifiedUsers == nil {
-					initVerifiedUsers()
-				}
-				totalUsers := len(verifiedUsers)
-				userFileMutex.Unlock()
-
-				sender := message.NewSender(botClient.API())
-				text := []styling.StyledTextOption{
-					styling.Bold(fmt.Sprintf("Bot Statistics 🗽\n\nVerified Users: %d", totalUsers)),
-				}
-				
-				var inputPeer tg.InputPeerClass
-				if u, found := e.Users[peerUserID]; found {
-					inputPeer = u.AsInputPeer()
-				} else {
-					inputPeer = &tg.InputPeerUser{UserID: peerUserID}
-				}
-				
-				_, err := sender.To(inputPeer).StyledText(ctx, text...)
-				return err
+			// Public: anyone can check bot statistics.
+			userFileMutex.Lock()
+			if verifiedUsers == nil {
+				initVerifiedUsers()
 			}
+			totalUsers := len(verifiedUsers)
+			userFileMutex.Unlock()
+
+			sender := message.NewSender(botClient.API())
+			text := []styling.StyledTextOption{
+				styling.Bold(fmt.Sprintf("Bot Statistics 🗽\n\nVerified Users: %d", totalUsers)),
+			}
+
+			var inputPeer tg.InputPeerClass
+			if u, found := e.Users[peerUserID]; found {
+				inputPeer = u.AsInputPeer()
+			} else {
+				inputPeer = &tg.InputPeerUser{UserID: peerUserID}
+			}
+
+			_, err := sender.To(inputPeer).StyledText(ctx, text...)
+			return err
 
 		} else if strings.HasPrefix(msg.Message, "/broadcast") {
 			if !isVerifiedMember(peerUserID) {
@@ -1210,7 +1289,12 @@ func main() {
 			text := []styling.StyledTextOption{
 				styling.Bold("❌ " + aerr.Error()),
 			}
-			_, _ = sender.To(&tg.InputPeerChannel{ChannelID: p.ChannelID}).StyledText(ctx, text...)
+			var pErr *promoteNeededError
+			if errors.As(aerr, &pErr) {
+				_, _ = sender.To(&tg.InputPeerChannel{ChannelID: p.ChannelID}).Markup(promoteErrorMarkup()).StyledText(ctx, text...)
+			} else {
+				_, _ = sender.To(&tg.InputPeerChannel{ChannelID: p.ChannelID}).StyledText(ctx, text...)
+			}
 			return nil
 		}
 
@@ -1316,7 +1400,7 @@ func main() {
 			if user, found := e.Users[update.UserID]; found {
 				firstName = user.FirstName
 			}
-			verified := isVerifiedMember(update.UserID)
+			verified := resolveVerified(ctx, update.UserID)
 			text, markup = startScreen(ctx, update.UserID, firstName, verified)
 
 		} else if data == "language" {
@@ -1332,7 +1416,7 @@ func main() {
 			if user, found := e.Users[update.UserID]; found {
 				firstName = user.FirstName
 			}
-			text, markup = startScreen(ctx, update.UserID, firstName, isVerifiedMember(update.UserID))
+			text, markup = startScreen(ctx, update.UserID, firstName, resolveVerified(ctx, update.UserID))
 
 		} else if data == "cancel_broadcast" {
 			adminOK := isAdmin(update.UserID)
@@ -1353,7 +1437,7 @@ func main() {
 			if user, found := e.Users[update.UserID]; found {
 				firstName = user.FirstName
 			}
-			text, markup = startScreen(ctx, update.UserID, firstName, isVerifiedMember(update.UserID))
+			text, markup = startScreen(ctx, update.UserID, firstName, resolveVerified(ctx, update.UserID))
 
 		} else if data == "admin_groups" || strings.HasPrefix(data, "admin_groups:") {
 			// Server-side admin authorization: non-admins are silently ignored.
@@ -2772,9 +2856,9 @@ func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClas
 			// bot with one-tap instructions - the userbot never messages
 			// anyone first.
 			if notifyPromoteUserbot(ctx, senderID, channelTitle) {
-				return 0, 0, fmt.Errorf("@%s was added to the channel, but Telegram does not allow bots to grant admin rights. Check your DM from me for one-tap instructions to make @%s an admin with the 'Invite Users' permission, then run /approveall again", userbotUser.Username, userbotUser.Username)
+				return 0, 0, &promoteNeededError{fmt.Errorf("@%s was added to the channel, but Telegram does not allow bots to grant admin rights. Check your DM from me for one-tap instructions to make @%s an admin with the 'Invite Users' permission, then run /approveall again", userbotUser.Username, userbotUser.Username)}
 			}
-			return 0, 0, fmt.Errorf("Telegram does not allow bots to grant admin rights. Please make @%s an admin of this channel with the 'Invite Users' permission (one time only), then run /approveall again", userbotUser.Username)
+			return 0, 0, &promoteNeededError{fmt.Errorf("Telegram does not allow bots to grant admin rights. Please make @%s an admin of this channel with the 'Invite Users' permission (one time only), then run /approveall again", userbotUser.Username)}
 		}
 
 		// Give the userbot's session a moment to see the new channel,
@@ -2797,9 +2881,9 @@ func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClas
 			// Userbot is in the channel but not an admin - DM the admin who
 			// ran the command with one-tap instructions (bot sends it).
 			if notifyPromoteUserbot(ctx, senderID, channelTitle) {
-				return 0, 0, fmt.Errorf("list join requests: %w\nCheck your DM from me - @%s needs admin rights with 'Invite Users' in this channel", lerr, userbotUser.Username)
+				return 0, 0, &promoteNeededError{fmt.Errorf("list join requests: %w\nCheck your DM from me - @%s needs admin rights with 'Invite Users' in this channel", lerr, userbotUser.Username)}
 			}
-			return 0, 0, fmt.Errorf("list join requests: %w\nMake sure @%s has admin rights with 'Invite Users' in this channel", lerr, userbotUser.Username)
+			return 0, 0, &promoteNeededError{fmt.Errorf("list join requests: %w\nMake sure @%s has admin rights with 'Invite Users' in this channel", lerr, userbotUser.Username)}
 		}
 		importers, hashes, names = imps, hs, nm
 	}
