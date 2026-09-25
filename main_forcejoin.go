@@ -38,6 +38,12 @@ var (
 	channelIDEnv         int64
 	cachedChannel        *tg.Channel
 	cachedInviteLink     string
+
+	// Chat-based login state for the userbot (used when no interactive
+	// terminal is available, e.g. on Railway).
+	authInputMu     sync.Mutex
+	authInputPrompt string
+	authInputCh     chan string
 )
 
 // findChannel locates the target channel: by username when configured,
@@ -211,7 +217,17 @@ func markUserVerified(userID int64) {
 
 type termAuth struct{}
 
+// chatLoginMode reports whether the userbot login should collect the phone
+// (from USERBOT_PHONE) and the login code / 2FA password via bot chat
+// messages instead of terminal prompts.
+func chatLoginMode() bool {
+	return strings.TrimSpace(os.Getenv("USERBOT_PHONE")) != ""
+}
+
 func (t termAuth) Phone(_ context.Context) (string, error) {
+	if phone := strings.TrimSpace(os.Getenv("USERBOT_PHONE")); phone != "" {
+		return phone, nil
+	}
 	fmt.Print("Enter phone number: ")
 	reader := bufio.NewReader(os.Stdin)
 	phone, _ := reader.ReadString('\n')
@@ -219,6 +235,9 @@ func (t termAuth) Phone(_ context.Context) (string, error) {
 }
 
 func (t termAuth) Password(_ context.Context) (string, error) {
+	if chatLoginMode() {
+		return waitForAuthInput("password")
+	}
 	fmt.Print("Enter 2FA password (leave empty if none): ")
 	reader := bufio.NewReader(os.Stdin)
 	pass, _ := reader.ReadString('\n')
@@ -230,10 +249,116 @@ func (t termAuth) AcceptTermsOfService(_ context.Context, tos tg.HelpTermsOfServ
 }
 
 func (t termAuth) Code(_ context.Context, _ *tg.AuthSentCode) (string, error) {
+	if chatLoginMode() {
+		return waitForAuthInput("code")
+	}
 	fmt.Print("Enter code: ")
 	reader := bufio.NewReader(os.Stdin)
 	code, _ := reader.ReadString('\n')
 	return strings.TrimSpace(code), nil
+}
+
+// waitForAuthInput blocks until an admin sends "/code <value>" or
+// "/password <value>" to the bot, or until the 15 minute timeout expires.
+func waitForAuthInput(kind string) (string, error) {
+	authInputMu.Lock()
+	authInputCh = make(chan string, 1)
+	authInputPrompt = kind
+	authInputMu.Unlock()
+
+	notifyAdminsAuthPending(kind)
+
+	select {
+	case v := <-authInputCh:
+		return v, nil
+	case <-time.After(15 * time.Minute):
+		authInputMu.Lock()
+		authInputCh = nil
+		authInputPrompt = ""
+		authInputMu.Unlock()
+		return "", fmt.Errorf("timed out waiting for %s from admin", kind)
+	}
+}
+
+// deliverAuthInput feeds "/code <value>" or "/password <value>" sent by an
+// admin into a pending login flow. Returns true when the message was consumed.
+func deliverAuthInput(text string, senderID int64) bool {
+	authInputMu.Lock()
+	defer authInputMu.Unlock()
+	if authInputCh == nil {
+		return false
+	}
+	if senderID == 0 || !isAdmin(senderID) {
+		return false
+	}
+
+	fields := strings.Fields(strings.TrimSpace(text))
+	if len(fields) != 2 {
+		return false
+	}
+	if fields[0] != "/"+authInputPrompt {
+		return false
+	}
+
+	select {
+	case authInputCh <- fields[1]:
+	default:
+		return false
+	}
+	close(authInputCh)
+	authInputCh = nil
+	authInputPrompt = ""
+	return true
+}
+
+// notifyAdminsAuthPending tells every admin what the bot is waiting for.
+func notifyAdminsAuthPending(kind string) {
+	storeMutex.Lock()
+	admins := make([]int64, 0, len(adminUsers))
+	for id := range adminUsers {
+		admins = append(admins, id)
+	}
+	storeMutex.Unlock()
+
+	if len(admins) == 0 {
+		log.Printf("Userbot login waiting for %s but no admins are configured", kind)
+		return
+	}
+
+	for _, id := range admins {
+		sender := message.NewSender(botClient.API())
+		text := []styling.StyledTextOption{
+			styling.Bold(fmt.Sprintf("🔐 Userbot login in progress.\n\nTelegram sent you a login %s. Send it here as:\n/%s <value>", kind, kind)),
+		}
+		var err error
+		for attempt := 0; attempt < 3; attempt++ {
+			if _, err = sender.To(&tg.InputPeerUser{UserID: id}).StyledText(context.Background(), text...); err == nil {
+				break
+			}
+			time.Sleep(2 * time.Second)
+		}
+		if err != nil {
+			log.Printf("Failed to notify admin %d about %s request: %v", id, kind, err)
+		}
+	}
+}
+
+// notifyAdminsUserbotLogin confirms a successful userbot login in chat.
+func notifyAdminsUserbotLogin(username string) {
+	storeMutex.Lock()
+	admins := make([]int64, 0, len(adminUsers))
+	for id := range adminUsers {
+		admins = append(admins, id)
+	}
+	storeMutex.Unlock()
+
+	for _, id := range admins {
+		sender := message.NewSender(botClient.API())
+		text := []styling.StyledTextOption{
+			styling.Bold(fmt.Sprintf("🤖 Userbot logged in successfully as @%s.", username)),
+		}
+		_, _ = sender.To(&tg.InputPeerUser{UserID: id}).StyledText(context.Background(), text...)
+	}
 }
 
 func (t termAuth) SignUp(_ context.Context) (auth.UserInfo, error) {
@@ -323,6 +448,16 @@ func main() {
 		var peerUserID int64
 		if peer, ok := msg.PeerID.(*tg.PeerUser); ok {
 			peerUserID = peer.UserID
+		}
+
+		// Feed login credentials to the pending userbot auth flow, if any.
+		if deliverAuthInput(msg.Message, peerUserID) {
+			sender := message.NewSender(botClient.API())
+			text := []styling.StyledTextOption{
+				styling.Bold("✅ Received. Continuing userbot login..."),
+			}
+			_, _ = sender.To(&tg.InputPeerUser{UserID: peerUserID}).StyledText(ctx, text...)
+			return nil
 		}
 
 		if strings.HasPrefix(msg.Message, "/start") {
@@ -691,6 +826,7 @@ func main() {
 			}
 			userbotUser = user
 			log.Printf("Userbot logged in successfully as @%s", user.Username)
+			notifyAdminsUserbotLogin(user.Username)
 
 			<-ctx.Done()
 			return ctx.Err()
