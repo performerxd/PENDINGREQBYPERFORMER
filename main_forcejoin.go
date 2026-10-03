@@ -2816,7 +2816,7 @@ func notifyPromoteUserbot(ctx context.Context, adminID int64, channelTitle strin
 // the bot approves those directly from updateBotChatInviteRequester.
 func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClass, channelID int64, channelTitle string, senderID int64) (int, int, error) {
 	if userbotClient == nil || userbotUser == nil {
-		return 0, 0, fmt.Errorf("the userbot is not logged in yet - wait for the login to finish and run /approveall again")
+		return 0, 0, &promoteNeededError{fmt.Errorf("the userbot is not logged in yet - wait for the login to finish and run /approveall again")}
 	}
 	botAPI := botClient.API()
 	if channelTitle == "" {
@@ -2827,7 +2827,7 @@ func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClas
 	// session-specific).
 	res, err := botAPI.ContactsResolveUsername(ctx, userbotUser.Username)
 	if err != nil {
-		return 0, 0, fmt.Errorf("resolve @%s: %w", userbotUser.Username, err)
+		return 0, 0, &promoteNeededError{fmt.Errorf("resolve @%s: %w", userbotUser.Username, err)}
 	}
 	var ubUser *tg.User
 	for _, u := range res.Users {
@@ -2836,7 +2836,7 @@ func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClas
 		}
 	}
 	if ubUser == nil {
-		return 0, 0, fmt.Errorf("could not resolve @%s", userbotUser.Username)
+		return 0, 0, &promoteNeededError{fmt.Errorf("could not resolve @%s", userbotUser.Username)}
 	}
 	ubInput := &tg.InputUser{UserID: ubUser.ID, AccessHash: ubUser.AccessHash}
 
@@ -2867,7 +2867,7 @@ func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClas
 		}); err != nil {
 			if !strings.Contains(err.Error(), "USER_ALREADY_PARTICIPANT") &&
 				!strings.Contains(err.Error(), "USER_NOT_MUTUAL_CONTACT") {
-				return 0, 0, fmt.Errorf("add @%s to the channel: %w\nMake sure the bot is an admin with 'Invite Users' rights in this channel", userbotUser.Username, err)
+				return 0, 0, &promoteNeededError{fmt.Errorf("add @%s to the channel: %w\nMake sure the bot is an admin with 'Invite Users' rights in this channel", userbotUser.Username, err)}
 			}
 		}
 		time.Sleep(2 * time.Second)
@@ -2897,7 +2897,7 @@ func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClas
 			}
 		}
 		if ubPeer == nil {
-			return 0, 0, fmt.Errorf("@%s joined but its session cannot see the channel yet - run /approveall again in a moment", userbotUser.Username)
+			return 0, 0, &promoteNeededError{fmt.Errorf("@%s joined but its session cannot see the channel yet - run /approveall again in a moment", userbotUser.Username)}
 		}
 	}
 
