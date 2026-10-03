@@ -612,9 +612,13 @@ type promoteNeededError struct{ err error }
 
 func (p *promoteNeededError) Error() string { return p.err.Error() }
 
-// promoteErrorMarkup builds the two inline buttons shown when the userbot
-// still needs to be promoted: Tutorial and the userbot promotion link.
-func promoteErrorMarkup() *tg.ReplyInlineMarkup {
+// promoteErrorMarkup builds the inline buttons shown when the userbot still
+// needs to be promoted: Tutorial and a Promote Userbot button. Telegram does
+// not support pre-filled admin deep links for user accounts (only bots), so
+// the Promote button opens the channel itself (public username or invite
+// link) where the admin can promote the userbot with all rights; it falls
+// back to the userbot's profile when the channel cannot be linked.
+func promoteErrorMarkup(ch *tg.Channel) *tg.ReplyInlineMarkup {
 	m := &tg.ReplyInlineMarkup{}
 	var row []tg.KeyboardButtonClass
 	if u := os.Getenv("TUTORIAL_URL"); u != "" {
@@ -622,11 +626,19 @@ func promoteErrorMarkup() *tg.ReplyInlineMarkup {
 	} else if link := joinURL(context.Background()); link != "" {
 		row = append(row, &tg.KeyboardButtonURL{Text: "📘 Tutorial", URL: link})
 	}
-	if userbotUser != nil && userbotUser.Username != "" {
-		row = append(row, &tg.KeyboardButtonURL{
-			Text: "➕ Promote Userbot",
-			URL:  "https://t.me/" + userbotUser.Username,
-		})
+	promoteURL := ""
+	if ch != nil {
+		if ch.Username != "" {
+			promoteURL = "https://t.me/" + ch.Username
+		} else if ch.ID == -channelIDEnv {
+			promoteURL = joinURL(context.Background())
+		}
+	}
+	if promoteURL == "" && userbotUser != nil && userbotUser.Username != "" {
+		promoteURL = "https://t.me/" + userbotUser.Username
+	}
+	if promoteURL != "" {
+		row = append(row, &tg.KeyboardButtonURL{Text: "➕ Promote Userbot", URL: promoteURL})
 	}
 	if len(row) > 0 {
 		m.Rows = append(m.Rows, tg.KeyboardButtonRow{Buttons: row})
@@ -983,7 +995,7 @@ func main() {
 					text := []styling.StyledTextOption{
 						styling.Bold(t(peerUserID, "approveall_private")),
 					}
-					_, _ = sender.Answer(e, update).Markup(promoteErrorMarkup()).StyledText(ctx, text...)
+					_, _ = sender.Answer(e, update).Markup(promoteErrorMarkup(nil)).StyledText(ctx, text...)
 					return nil
 				}
 				target := &tg.InputChannel{ChannelID: c.ID, AccessHash: c.AccessHash}
@@ -994,7 +1006,7 @@ func main() {
 					}
 					var pErr *promoteNeededError
 					if errors.As(aerr, &pErr) {
-						_, _ = sender.Answer(e, update).Markup(promoteErrorMarkup()).StyledText(ctx, text...)
+						_, _ = sender.Answer(e, update).Markup(promoteErrorMarkup(c)).StyledText(ctx, text...)
 					} else {
 						_, _ = sender.Answer(e, update).StyledText(ctx, text...)
 					}
@@ -1024,11 +1036,15 @@ func main() {
 				text := []styling.StyledTextOption{
 					styling.Bold(t(peerUserID, "only_channel")),
 				}
-				_, err := sender.Answer(e, update).Markup(promoteErrorMarkup()).StyledText(ctx, text...)
+				_, err := sender.Answer(e, update).Markup(promoteErrorMarkup(nil)).StyledText(ctx, text...)
 				return err
 			}
 
 			var cmdSenderID int64
+			var chEntity *tg.Channel
+			if ch, found := e.Channels[channelID]; found {
+				chEntity = ch
+			}
 			if fu, ok := msg.FromID.(*tg.PeerUser); ok {
 				cmdSenderID = fu.UserID
 			}
@@ -1039,7 +1055,7 @@ func main() {
 				}
 				var pErr *promoteNeededError
 				if errors.As(aerr, &pErr) {
-					_, _ = sender.Answer(e, update).Markup(promoteErrorMarkup()).StyledText(ctx, text...)
+					_, _ = sender.Answer(e, update).Markup(promoteErrorMarkup(chEntity)).StyledText(ctx, text...)
 				} else {
 					_, _ = sender.Answer(e, update).StyledText(ctx, text...)
 				}
@@ -1298,9 +1314,11 @@ func main() {
 		}
 		var botChannel tg.InputChannelClass
 		var channelTitle string
+		var chEntity *tg.Channel
 		if ch, found := e.Channels[p.ChannelID]; found {
 			botChannel = &tg.InputChannel{ChannelID: p.ChannelID, AccessHash: ch.AccessHash}
 			channelTitle = ch.Title
+			chEntity = ch
 		} else {
 			botChannel = &tg.InputChannel{ChannelID: p.ChannelID}
 		}
@@ -1317,7 +1335,7 @@ func main() {
 			}
 			var pErr *promoteNeededError
 			if errors.As(aerr, &pErr) {
-				_, _ = sender.To(&tg.InputPeerChannel{ChannelID: p.ChannelID}).Markup(promoteErrorMarkup()).StyledText(ctx, text...)
+				_, _ = sender.To(&tg.InputPeerChannel{ChannelID: p.ChannelID}).Markup(promoteErrorMarkup(chEntity)).StyledText(ctx, text...)
 			} else {
 				_, _ = sender.To(&tg.InputPeerChannel{ChannelID: p.ChannelID}).StyledText(ctx, text...)
 			}
