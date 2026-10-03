@@ -974,8 +974,34 @@ func main() {
 			sender := message.NewSender(botClient.API())
 
 			if _, isPrivate := msg.PeerID.(*tg.PeerUser); isPrivate {
+				// PM /approveall targets the configured force-join channel.
+				// Whenever pending requests cannot be purged right away
+				// (bot/userbot not admin there yet), reply with the
+				// Tutorial + Promote Userbot inline buttons.
+				c := findChannelFor(ctx, botClient.API())
+				if c == nil {
+					text := []styling.StyledTextOption{
+						styling.Bold(t(peerUserID, "approveall_private")),
+					}
+					_, _ = sender.Answer(e, update).Markup(promoteErrorMarkup()).StyledText(ctx, text...)
+					return nil
+				}
+				target := &tg.InputChannel{ChannelID: c.ID, AccessHash: c.AccessHash}
+				approved, failed, aerr := runApproveAllForChannel(ctx, target, c.ID, c.Title, peerUserID)
+				if aerr != nil {
+					text := []styling.StyledTextOption{
+						styling.Bold("❌ " + aerr.Error()),
+					}
+					var pErr *promoteNeededError
+					if errors.As(aerr, &pErr) {
+						_, _ = sender.Answer(e, update).Markup(promoteErrorMarkup()).StyledText(ctx, text...)
+					} else {
+						_, _ = sender.Answer(e, update).StyledText(ctx, text...)
+					}
+					return nil
+				}
 				text := []styling.StyledTextOption{
-					styling.Bold(t(peerUserID, "approveall_private")),
+					styling.Bold(fmt.Sprintf(t(peerUserID, "approveall_result"), approved, failed)),
 				}
 				_, err := sender.Answer(e, update).StyledText(ctx, text...)
 				return err
@@ -998,7 +1024,7 @@ func main() {
 				text := []styling.StyledTextOption{
 					styling.Bold(t(peerUserID, "only_channel")),
 				}
-				_, err := sender.Answer(e, update).StyledText(ctx, text...)
+				_, err := sender.Answer(e, update).Markup(promoteErrorMarkup()).StyledText(ctx, text...)
 				return err
 			}
 
