@@ -560,6 +560,218 @@ func isVerifiedMember(userID int64) bool {
 	return exists
 }
 
+// ---------------------------------------------------------------------------
+// Access-request gate for /approveall: non-admins must request access; the
+// owner approves/declines from a DM notification; approval unlocks exactly
+// ONE /approveall run, after which a new request is required.
+// ---------------------------------------------------------------------------
+
+var (
+	accessMu      sync.Mutex
+	accessCredits = map[int64]struct{}{} // users with one unused /approveall credit
+	accessPending = map[int64]struct{}{} // users with a pending access request
+	accessNames   = map[int64]string{}   // requester display names
+)
+
+type accessStateFile struct {
+	Credits []int64          `json:"credits"`
+	Pending []int64          `json:"pending"`
+	Names   map[int64]string `json:"names,omitempty"`
+}
+
+func accessStatePath() string {
+	return filepath.Join("data", "access_state.json")
+}
+
+func loadAccessState() {
+	accessMu.Lock()
+	defer accessMu.Unlock()
+	raw, err := os.ReadFile(accessStatePath())
+	if err != nil {
+		return
+	}
+	var st accessStateFile
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return
+	}
+	for _, id := range st.Credits {
+		accessCredits[id] = struct{}{}
+	}
+	for _, id := range st.Pending {
+		accessPending[id] = struct{}{}
+	}
+	for id, name := range st.Names {
+		accessNames[id] = name
+	}
+}
+
+func saveAccessStateLocked() {
+	st := accessStateFile{Names: accessNames}
+	for id := range accessCredits {
+		st.Credits = append(st.Credits, id)
+	}
+	for id := range accessPending {
+		st.Pending = append(st.Pending, id)
+	}
+	if err := os.MkdirAll("data", 0755); err == nil {
+		if raw, err := json.MarshalIndent(st, "", "  "); err == nil {
+			_ = os.WriteFile(accessStatePath(), raw, 0644)
+		}
+	}
+}
+
+func hasAccessCredit(userID int64) bool {
+	accessMu.Lock()
+	defer accessMu.Unlock()
+	_, ok := accessCredits[userID]
+	return ok
+}
+
+// canUseApproveAll: admins bypass the gate; everyone else needs an
+// unused one-time credit.
+func canUseApproveAll(userID int64) bool {
+	if isAdmin(userID) {
+		return true
+	}
+	return hasAccessCredit(userID)
+}
+
+// requestAccessPending registers a pending request; returns false when one
+// is already open for this user.
+func requestAccessPending(userID int64, name string) bool {
+	accessMu.Lock()
+	defer accessMu.Unlock()
+	if _, ok := accessPending[userID]; ok {
+		return false
+	}
+	accessPending[userID] = struct{}{}
+	if name != "" {
+		accessNames[userID] = name
+	}
+	saveAccessStateLocked()
+	return true
+}
+
+// resolveAccessRequest moves a pending request to accepted/declined.
+func resolveAccessRequest(userID int64, approve bool) bool {
+	accessMu.Lock()
+	defer accessMu.Unlock()
+	if _, ok := accessPending[userID]; !ok {
+		return false
+	}
+	delete(accessPending, userID)
+	if approve {
+		accessCredits[userID] = struct{}{}
+	}
+	saveAccessStateLocked()
+	return true
+}
+
+// consumeAccessCredit spends the user's one-time approval.
+func consumeAccessCredit(userID int64) bool {
+	accessMu.Lock()
+	defer accessMu.Unlock()
+	if _, ok := accessCredits[userID]; !ok {
+		return false
+	}
+	delete(accessCredits, userID)
+	saveAccessStateLocked()
+	return true
+}
+
+// allAdminIDs lists every configured admin (env + Supabase/legacy file).
+func allAdminIDs() []int64 {
+	seen := make(map[int64]struct{})
+	var ids []int64
+	add := func(id int64) {
+		if id == 0 {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	for _, id := range readEnvAdminIDs() {
+		add(id)
+	}
+	if supabaseEnabled {
+		storeMutex.Lock()
+		for id := range adminUsers {
+			add(id)
+		}
+		storeMutex.Unlock()
+	} else {
+		for _, id := range readLegacyAdminIDs() {
+			add(id)
+		}
+	}
+	return ids
+}
+
+// accessGateText and accessGateMarkup form the "request access" gate reply.
+func accessGateText() []styling.StyledTextOption {
+	return []styling.StyledTextOption{
+		styling.Bold("🔐 Access Required\n\nApproving pending join requests needs owner approval.\n\nTap the button below to request one-time access. The owner will get a notification with Accept / Decline buttons."),
+	}
+}
+
+func accessGateMarkup() *tg.ReplyInlineMarkup {
+	return &tg.ReplyInlineMarkup{Rows: []tg.KeyboardButtonRow{{
+		Buttons: []tg.KeyboardButtonClass{
+			&tg.KeyboardButtonCallback{Text: "🔐 Request Access", Data: []byte("req_access")},
+		},
+	}}}
+}
+
+// notifyAccessRequest DMs every admin the Accept / Decline notification for
+// a new access request. Sent from the BOT.
+func notifyAccessRequest(ctx context.Context, requesterID int64) int {
+	accessMu.Lock()
+	name := accessNames[requesterID]
+	accessMu.Unlock()
+	if name == "" {
+		name = fmt.Sprintf("User %d", requesterID)
+	}
+
+	text := []styling.StyledTextOption{
+		styling.Bold(fmt.Sprintf("🔐 New Access Request\n\n👤 User: %s\n🆔 ID: %d\n\nThey want one-time permission to approve pending join requests (/approveall).", name, requesterID)),
+	}
+	markup := &tg.ReplyInlineMarkup{Rows: []tg.KeyboardButtonRow{{
+		Buttons: []tg.KeyboardButtonClass{
+			&tg.KeyboardButtonCallback{Text: "✅ Accept", Data: []byte("access_yes:" + strconv.FormatInt(requesterID, 10))},
+			&tg.KeyboardButtonCallback{Text: "❌ Decline", Data: []byte("access_no:" + strconv.FormatInt(requesterID, 10))},
+		},
+	}}}
+
+	sent := 0
+	sender := message.NewSender(botClient.API())
+	for _, adminID := range allAdminIDs() {
+		var peer tg.InputPeerClass
+		trackMu.Lock()
+		peer = userPeers[adminID]
+		trackMu.Unlock()
+		if peer == nil {
+			continue
+		}
+		if _, err := sender.To(peer).Markup(markup).StyledText(ctx, text...); err == nil {
+			sent++
+		}
+	}
+	return sent
+}
+
+// accessRequesterName resolves the best-known display name for a user.
+func accessRequesterName(e tg.Entities, userID int64) string {
+	if u, found := e.Users[userID]; found {
+		return strings.TrimSpace(u.FirstName + " " + u.LastName)
+	}
+	accessMu.Lock()
+	defer accessMu.Unlock()
+	return accessNames[userID]
+}
+
 // isUserInForceChannel checks live whether the user is currently a member of
 // the force-join channel (CHANNEL_ID).
 func isUserInForceChannel(ctx context.Context, userID int64) bool {
@@ -865,6 +1077,7 @@ func main() {
 	apiHash := os.Getenv("API_HASH")
 	botToken := os.Getenv("BOT_TOKEN")
 	channelUsername = os.Getenv("CHANNEL_USERNAME")
+	loadAccessState()
 
 	channelIDStr := os.Getenv("CHANNEL_ID")
 	if channelUsername == "" && channelIDStr == "" {
@@ -986,6 +1199,11 @@ func main() {
 			sender := message.NewSender(botClient.API())
 
 			if _, isPrivate := msg.PeerID.(*tg.PeerUser); isPrivate {
+				// Non-admins need one-time access approval from the owner.
+				if !canUseApproveAll(peerUserID) {
+					_, _ = sender.Answer(e, update).Markup(accessGateMarkup()).StyledText(ctx, accessGateText()...)
+					return nil
+				}
 				// PM /approveall targets the configured force-join channel.
 				// Whenever pending requests cannot be purged right away
 				// (bot/userbot not admin there yet), reply with the
@@ -1012,8 +1230,13 @@ func main() {
 					}
 					return nil
 				}
+				resultMsg := fmt.Sprintf(t(peerUserID, "approveall_result"), approved, failed)
+				// One-time credit is spent on a successful run.
+				if consumeAccessCredit(peerUserID) {
+					resultMsg += "\n\n🔓 One-time access used. Request access again for the next run."
+				}
 				text := []styling.StyledTextOption{
-					styling.Bold(fmt.Sprintf(t(peerUserID, "approveall_result"), approved, failed)),
+					styling.Bold(resultMsg),
 				}
 				_, err := sender.Answer(e, update).StyledText(ctx, text...)
 				return err
@@ -1048,6 +1271,11 @@ func main() {
 			if fu, ok := msg.FromID.(*tg.PeerUser); ok {
 				cmdSenderID = fu.UserID
 			}
+			// Non-admins need one-time access approval from the owner.
+			if !canUseApproveAll(cmdSenderID) {
+				_, _ = sender.Answer(e, update).Markup(accessGateMarkup()).StyledText(ctx, accessGateText()...)
+				return nil
+			}
 			approved, failed, aerr := runApproveAllForChannel(ctx, botChannel, channelID, channelTitle, cmdSenderID)
 			if aerr != nil {
 				text := []styling.StyledTextOption{
@@ -1062,8 +1290,13 @@ func main() {
 				return nil
 			}
 
+			resultMsg := fmt.Sprintf(t(peerUserID, "approveall_result"), approved, failed)
+			// One-time credit is spent on a successful run.
+			if consumeAccessCredit(cmdSenderID) {
+				resultMsg += "\n\n🔓 One-time access used. Request access again for the next run."
+			}
 			text := []styling.StyledTextOption{
-				styling.Bold(fmt.Sprintf(t(peerUserID, "approveall_result"), approved, failed)),
+				styling.Bold(resultMsg),
 			}
 			_, err := sender.Answer(e, update).StyledText(ctx, text...)
 			return err
@@ -1328,6 +1561,12 @@ func main() {
 			senderID = fu.UserID
 		}
 
+		// Non-admins need one-time access approval from the owner.
+		if !canUseApproveAll(senderID) {
+			_, _ = sender.To(&tg.InputPeerChannel{ChannelID: p.ChannelID}).Markup(accessGateMarkup()).StyledText(ctx, accessGateText()...)
+			return nil
+		}
+
 		approved, failed, aerr := runApproveAllForChannel(ctx, botChannel, p.ChannelID, channelTitle, senderID)
 		if aerr != nil {
 			text := []styling.StyledTextOption{
@@ -1342,8 +1581,13 @@ func main() {
 			return nil
 		}
 
+		resultMsg := fmt.Sprintf(t(senderID, "approveall_result"), approved, failed)
+		// One-time credit is spent on a successful run.
+		if consumeAccessCredit(senderID) {
+			resultMsg += "\n\n🔓 One-time access used. Request access again for the next run."
+		}
 		text := []styling.StyledTextOption{
-			styling.Bold(fmt.Sprintf(t(senderID, "approveall_result"), approved, failed)),
+			styling.Bold(resultMsg),
 		}
 		_, _ = sender.To(&tg.InputPeerChannel{ChannelID: p.ChannelID}).StyledText(ctx, text...)
 		return nil
@@ -1482,6 +1726,75 @@ func main() {
 				firstName = user.FirstName
 			}
 			text, markup = startScreen(ctx, update.UserID, firstName, resolveVerified(ctx, update.UserID))
+
+		} else if data == "req_access" {
+			// User tapped "Request Access".
+			uid := update.UserID
+			if isAdmin(uid) {
+				text = []styling.StyledTextOption{
+					styling.Bold("✅ You are the owner - /approveall is always available to you."),
+				}
+			} else if hasAccessCredit(uid) {
+				text = []styling.StyledTextOption{
+					styling.Bold("✅ You already have one-time access - run /approveall now."),
+				}
+			} else if !requestAccessPending(uid, accessRequesterName(e, uid)) {
+				text = []styling.StyledTextOption{
+					styling.Bold("⏳ You already have a pending request - wait for the owner's decision."),
+				}
+			} else {
+				text = []styling.StyledTextOption{
+					styling.Bold("🔐 Request sent to the owner.\n\nYou'll be notified here once it is accepted or declined. Approval unlocks ONE /approveall run."),
+				}
+				notifyAccessRequest(ctx, uid)
+			}
+
+		} else if strings.HasPrefix(data, "access_yes:") || strings.HasPrefix(data, "access_no:") {
+			// Server-side admin authorization: only admins decide.
+			if !isAdmin(update.UserID) {
+				return nil
+			}
+			target, _ := strconv.ParseInt(strings.TrimPrefix(strings.TrimPrefix(data, "access_yes:"), "access_no:"), 10, 64)
+			approve := strings.HasPrefix(data, "access_yes:")
+			accessMu.Lock()
+			name := accessNames[target]
+			accessMu.Unlock()
+			if name == "" {
+				name = fmt.Sprintf("User %d", target)
+			}
+			if !resolveAccessRequest(target, approve) {
+				text = []styling.StyledTextOption{
+					styling.Bold("⚠️ This request was already handled."),
+				}
+			} else if approve {
+				text = []styling.StyledTextOption{
+					styling.Bold(fmt.Sprintf("✅ Approved %s (%d) for ONE /approveall run.", name, target)),
+				}
+				trackMu.Lock()
+				reqPeer := userPeers[target]
+				trackMu.Unlock()
+				if reqPeer != nil {
+					go func() {
+						bgCtx := context.Background()
+						_, _ = message.NewSender(botClient.API()).To(reqPeer).StyledText(bgCtx,
+							styling.Bold("✅ Your access request was approved!\n\nYou can now run /approveall ONE time. After that, request access again."))
+					}()
+				}
+			} else {
+				text = []styling.StyledTextOption{
+					styling.Bold(fmt.Sprintf("❌ Declined %s (%d).", name, target)),
+				}
+				trackMu.Lock()
+				reqPeer := userPeers[target]
+				trackMu.Unlock()
+				if reqPeer != nil {
+					go func() {
+						bgCtx := context.Background()
+						_, _ = message.NewSender(botClient.API()).To(reqPeer).StyledText(bgCtx,
+							styling.Bold("❌ Your access request was declined by the owner."))
+					}()
+				}
+			}
 
 		} else if data == "admin_groups" || strings.HasPrefix(data, "admin_groups:") {
 			// Server-side admin authorization: non-admins are silently ignored.
