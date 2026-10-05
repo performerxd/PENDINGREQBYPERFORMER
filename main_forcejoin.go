@@ -302,6 +302,26 @@ func startScreen(ctx context.Context, userID int64, firstName string, verified b
 			},
 		},
 	})
+	// Per-user account login toggle (free-for-all approving).
+	if userLoggedIn(userID) {
+		m.Rows = append(m.Rows, tg.KeyboardButtonRow{
+			Buttons: []tg.KeyboardButtonClass{
+				&tg.KeyboardButtonCallback{
+					Text: "🔓 Logout",
+					Data: []byte("user_logout"),
+				},
+			},
+		})
+	} else {
+		m.Rows = append(m.Rows, tg.KeyboardButtonRow{
+			Buttons: []tg.KeyboardButtonClass{
+				&tg.KeyboardButtonCallback{
+					Text: "🔐 Login",
+					Data: []byte("user_login"),
+				},
+			},
+		})
+	}
 	if isAdmin(userID) {
 		m.Rows = append(m.Rows, tg.KeyboardButtonRow{
 			Buttons: []tg.KeyboardButtonClass{
@@ -641,13 +661,13 @@ func hasAccessCredit(userID int64) bool {
 	return ok
 }
 
-// canUseApproveAll: admins bypass the gate; everyone else needs an
-// unused one-time credit.
+// canUseApproveAll: admins use the shared userbot; everyone else uses their
+// own logged-in account (free for all).
 func canUseApproveAll(userID int64) bool {
 	if isAdmin(userID) {
 		return true
 	}
-	return hasAccessCredit(userID)
+	return userLoggedIn(userID)
 }
 
 // requestAccessPending registers a pending request; returns false when one
@@ -724,17 +744,18 @@ func allAdminIDs() []int64 {
 	return ids
 }
 
-// accessGateText and accessGateMarkup form the "request access" gate reply.
+// accessGateText and accessGateMarkup form the login gate reply: users must
+// connect their own Telegram account before approving.
 func accessGateText() []styling.StyledTextOption {
 	return []styling.StyledTextOption{
-		styling.Bold("🔐 Access Required\n\nApproving pending join requests needs owner approval.\n\nTap the button below to request one-time access. The owner will get a notification with Accept / Decline buttons."),
+		styling.Bold("🔐 Login Required\n\nTo approve pending join requests, connect your own Telegram account first. Your session stays private and you can /logout anytime."),
 	}
 }
 
 func accessGateMarkup() *tg.ReplyInlineMarkup {
 	return &tg.ReplyInlineMarkup{Rows: []tg.KeyboardButtonRow{{
 		Buttons: []tg.KeyboardButtonClass{
-			&tg.KeyboardButtonCallback{Text: "🔐 Request Access", Data: []byte("req_access")},
+			&tg.KeyboardButtonCallback{Text: "🔐 Login", Data: []byte("user_login")},
 		},
 	}}}
 }
@@ -784,6 +805,394 @@ func accessRequesterName(e tg.Entities, userID int64) string {
 	accessMu.Lock()
 	defer accessMu.Unlock()
 	return accessNames[userID]
+}
+
+// ---------------------------------------------------------------------------
+// Per-user account login: any user connects their own Telegram account and
+// approves pending join requests with it. No shared userbot required.
+// ---------------------------------------------------------------------------
+
+var (
+	ucMu        sync.Mutex
+	userClients = map[int64]*telegram.Client{}      // userID -> live client
+	userCancels = map[int64]context.CancelFunc{}    // userID -> client cancel
+	lfMu        sync.Mutex
+	loginFlows  = map[int64]*userLoginFlow{}        // userID -> in-progress login
+)
+
+type userLoginFlow struct {
+	Stage   string // phone | code | password
+	Phone   string
+	Hash    string
+	Cancel  context.CancelFunc
+	PhoneCh chan string
+	CodeCh  chan string
+	PassCh  chan string
+}
+
+func userSessionPath(userID int64) string {
+	return filepath.Join("session", fmt.Sprintf("user_%d.session", userID))
+}
+
+func userLoggedIn(userID int64) bool {
+	ucMu.Lock()
+	defer ucMu.Unlock()
+	_, ok := userClients[userID]
+	return ok
+}
+
+func getUserClient(userID int64) *telegram.Client {
+	ucMu.Lock()
+	defer ucMu.Unlock()
+	return userClients[userID]
+}
+
+func registerUserClient(userID int64, client *telegram.Client, cancel context.CancelFunc) {
+	ucMu.Lock()
+	userClients[userID] = client
+	userCancels[userID] = cancel
+	ucMu.Unlock()
+	lfMu.Lock()
+	delete(loginFlows, userID)
+	lfMu.Unlock()
+}
+
+// replyUserPM sends a bold text DM from the BOT to a user.
+func replyUserPM(userID int64, text string) {
+	trackMu.Lock()
+	peer := userPeers[userID]
+	trackMu.Unlock()
+	if peer == nil {
+		peer = &tg.InputPeerUser{UserID: userID}
+	}
+	_, _ = message.NewSender(botClient.API()).To(peer).StyledText(context.Background(), styling.Bold(text))
+}
+
+// startUserLogin begins the interactive login for a user via bot PM.
+func startUserLogin(userID int64) {
+	if userLoggedIn(userID) {
+		replyUserPM(userID, "✅ Your account is already logged in. Run /approveall to approve pending join requests.")
+		return
+	}
+	lfMu.Lock()
+	if _, busy := loginFlows[userID]; busy {
+		lfMu.Unlock()
+		replyUserPM(userID, "⏳ A login is already in progress - send the value I asked for, or send /logout to abort.")
+		return
+	}
+	lfMu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	flow := &userLoginFlow{
+		Stage:   "phone",
+		Cancel:  cancel,
+		PhoneCh: make(chan string, 1),
+		CodeCh:  make(chan string, 1),
+		PassCh:  make(chan string, 1),
+	}
+	lfMu.Lock()
+	loginFlows[userID] = flow
+	lfMu.Unlock()
+
+	go runUserLogin(userID, flow, ctx, cancel)
+}
+
+// runUserLogin drives the Telegram auth flow for one user. The client stays
+// connected in the background after success; prompts/inputs travel through
+// the bot PM via the flow channels.
+func runUserLogin(userID int64, flow *userLoginFlow, ctx context.Context, cancel context.CancelFunc) {
+	defer func() {
+		cancel()
+		lfMu.Lock()
+		if cur, ok := loginFlows[userID]; ok && cur == flow {
+			delete(loginFlows, userID)
+		}
+		lfMu.Unlock()
+	}()
+
+	client := telegram.NewClient(apiIDValue, apiHashValue, telegram.Options{
+		SessionStorage: &session.FileStorage{Path: userSessionPath(userID)},
+	})
+	if err := client.Run(ctx, func(rc context.Context) error {
+		api := client.API()
+
+		// A persisted session may already be authorized (reconnect).
+		if st, err := client.Auth().Status(rc); err == nil && st.Authorized {
+			registerUserClient(userID, client, cancel)
+			replyUserPM(userID, "✅ Logged in successfully!\n\nRun /approveall in your channel (or here with the channel ID) to approve pending join requests with your own account.")
+			<-rc.Done()
+			return rc.Err()
+		}
+
+		// Stage 1: phone number.
+		replyUserPM(userID, "🔐 Login\n\nPlease Enter your number (Without + and Without Space like 91xxxxxxxxxx) where 91 is country code and xxxxxxxxxx is number.\n\nSend /logout to abort.")
+		select {
+		case flow.Phone = <-flow.PhoneCh:
+		case <-time.After(10 * time.Minute):
+			replyUserPM(userID, "⏰ Login timed out. Send /login to try again.")
+			return nil
+		case <-rc.Done():
+			return rc.Err()
+		}
+
+		sent, err := api.AuthSendCode(rc, &tg.AuthSendCodeRequest{
+			PhoneNumber: flow.Phone,
+			APIID:       apiIDValue,
+			APIHash:     apiHashValue,
+			Settings:    tg.CodeSettings{},
+		})
+		if err != nil {
+			replyUserPM(userID, "❌ Login failed: "+err.Error()+"\n\nSend /login to try again.")
+			return nil
+		}
+		sc, ok := sent.(*tg.AuthSentCode)
+		if !ok || sc.PhoneCodeHash == "" {
+			replyUserPM(userID, "❌ Login failed: unexpected code response. Send /login to try again.")
+			return nil
+		}
+		flow.Hash = sc.PhoneCodeHash
+
+		// Stage 2: login code.
+		flow.Stage = "code"
+		replyUserPM(userID, "🔑 Code sent to your Telegram (check the official Telegram service message).\n\nSend the code here - spaces between digits are fine.")
+		var code string
+		select {
+		case code = <-flow.CodeCh:
+		case <-time.After(15 * time.Minute):
+			replyUserPM(userID, "⏰ Login timed out. Send /login to try again.")
+			return nil
+		case <-rc.Done():
+			return rc.Err()
+		}
+
+		_, err = api.AuthSignIn(rc, &tg.AuthSignInRequest{
+			PhoneNumber:   flow.Phone,
+			PhoneCodeHash: flow.Hash,
+			PhoneCode:     code,
+		})
+		if err != nil && strings.Contains(err.Error(), "SESSION_PASSWORD_NEEDED") {
+			// Stage 3: two-step verification password.
+			flow.Stage = "password"
+			replyUserPM(userID, "🔒 Two-step verification is enabled. Please send your password.")
+			var pass string
+			select {
+			case pass = <-flow.PassCh:
+			case <-time.After(10 * time.Minute):
+				replyUserPM(userID, "⏰ Login timed out. Send /login to try again.")
+				return nil
+			case <-rc.Done():
+				return rc.Err()
+			}
+			_, err = api.AuthPassword(rc, &tg.AuthPasswordRequest{Password: pass})
+		}
+		if err != nil {
+			replyUserPM(userID, "❌ Login failed: "+err.Error()+"\n\nSend /login to try again.")
+			return nil
+		}
+
+		st, serr := client.Auth().Status(rc)
+		if serr != nil || !st.Authorized {
+			replyUserPM(userID, "❌ Login could not be confirmed. Send /login to try again.")
+			return nil
+		}
+		registerUserClient(userID, client, cancel)
+		replyUserPM(userID, "✅ Logged in successfully!\n\nRun /approveall in your channel (or here with the channel ID, like /approveall -1001234567890) to approve pending join requests with your own account.")
+		<-rc.Done()
+		return rc.Err()
+	}); err != nil && ctx.Err() == nil {
+		log.Printf("user login for %d ended: %v", userID, err)
+	}
+}
+
+// handleUserLoginInput routes a PM message into an in-progress login flow.
+// Returns true when the message was consumed.
+func handleUserLoginInput(userID int64, text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "/logout" || trimmed == "/cancel" {
+		abortUserLogin(userID)
+		replyUserPM(userID, "🚫 Login aborted. Send /login to try again.")
+		return true
+	}
+	lfMu.Lock()
+	flow := loginFlows[userID]
+	lfMu.Unlock()
+	if flow == nil {
+		return false
+	}
+
+	send := func(ch chan string, v string) {
+		select {
+		case ch <- v:
+		default:
+		}
+	}
+
+	switch flow.Stage {
+	case "phone":
+		phone := strings.Map(func(r rune) rune {
+			if r >= '0' && r <= '9' {
+				return r
+			}
+			return -1
+		}, strings.TrimSpace(text))
+		if phone == "" {
+			replyUserPM(userID, "⚠️ Please send your phone number as digits only, like 91xxxxxxxxxx.")
+			return true
+		}
+		send(flow.PhoneCh, phone)
+		return true
+	case "code":
+		code := strings.ReplaceAll(strings.TrimSpace(text), " ", "")
+		if code == "" {
+			return true
+		}
+		send(flow.CodeCh, code)
+		return true
+	case "password":
+		pass := strings.TrimSpace(text)
+		if pass == "" {
+			return true
+		}
+		send(flow.PassCh, pass)
+		return true
+	}
+	return true
+}
+
+// abortUserLogin cancels an in-progress login flow (without deleting any
+// previously stored session).
+func abortUserLogin(userID int64) bool {
+	lfMu.Lock()
+	flow := loginFlows[userID]
+	if flow != nil {
+		delete(loginFlows, userID)
+	}
+	lfMu.Unlock()
+	if flow != nil && flow.Cancel != nil {
+		flow.Cancel()
+		return true
+	}
+	return false
+}
+
+// logoutUser disconnects and deletes the user's stored session.
+func logoutUser(userID int64) bool {
+	abortUserLogin(userID)
+	ucMu.Lock()
+	cancel := userCancels[userID]
+	delete(userClients, userID)
+	delete(userCancels, userID)
+	ucMu.Unlock()
+	if cancel != nil {
+		cancel()
+		_ = os.Remove(userSessionPath(userID))
+		return true
+	}
+	return false
+}
+
+// ensureUserClient reconnects a previously logged-in user from their stored
+// session (e.g. after a redeploy). Returns nil when no session exists.
+func ensureUserClient(userID int64) *telegram.Client {
+	if c := getUserClient(userID); c != nil {
+		return c
+	}
+	if _, err := os.Stat(userSessionPath(userID)); err != nil {
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	client := telegram.NewClient(apiIDValue, apiHashValue, telegram.Options{
+		SessionStorage: &session.FileStorage{Path: userSessionPath(userID)},
+	})
+
+	connected := make(chan bool, 1)
+	go func() {
+		err := client.Run(ctx, func(rc context.Context) error {
+			if st, serr := client.Auth().Status(rc); serr == nil && st.Authorized {
+				connected <- true
+				<-rc.Done()
+				return rc.Err()
+			}
+			connected <- false
+			return nil
+		})
+		if err != nil && ctx.Err() == nil {
+			log.Printf("user client for %d ended: %v", userID, err)
+		}
+	}()
+
+	select {
+	case ok := <-connected:
+		if ok {
+			registerUserClient(userID, client, cancel)
+			return client
+		}
+		cancel()
+		return nil
+	case <-time.After(30 * time.Second):
+		cancel()
+		return nil
+	}
+}
+
+// userLookupChannel resolves a channel peer with the given user session
+// (access hashes are session-specific). Scans the user's dialogs.
+func userLookupChannel(ctx context.Context, api *tg.Client, id int64) tg.InputPeerClass {
+	offset := &tg.InputPeerEmpty{}
+	for page := 0; page < 20; page++ {
+		result, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
+			OffsetPeer: offset,
+			Limit:      100,
+		})
+		if err != nil {
+			return nil
+		}
+		dialogs, ok := result.(*tg.MessagesDialogs)
+		if !ok {
+			return nil
+		}
+		for _, ch := range dialogs.Chats {
+			if c, ok := ch.(*tg.Channel); ok && c.ID == id && !c.Min {
+				return &tg.InputPeerChannel{ChannelID: c.ID, AccessHash: c.AccessHash}
+			}
+			if c, ok := ch.(*tg.Chat); ok && c.ID == -id && !c.Left && !c.Deactivated {
+				return &tg.InputPeerChat{ChatID: c.ID}
+			}
+		}
+		var next tg.InputPeerClass
+		for _, d := range dialogs.Dialogs {
+			if p, ok := d.Peer.(*tg.PeerChannel); ok {
+				for _, c := range dialogs.Chats {
+					if cc, ok := c.(*tg.Channel); ok && cc.ID == p.ChannelID {
+						next = &tg.InputPeerChannel{ChannelID: cc.ID, AccessHash: cc.AccessHash}
+					}
+				}
+			}
+		}
+		if next == nil {
+			return nil
+		}
+		offset = next
+	}
+	return nil
+}
+
+// runApproveAllOwnAccount approves pending join requests in a channel using
+// the requester's OWN logged-in Telegram account.
+func runApproveAllOwnAccount(ctx context.Context, api *tg.Client, channelID int64, channelTitle string) (int, int, error) {
+	peer := userLookupChannel(ctx, api, channelID)
+	if peer == nil {
+		return 0, 0, fmt.Errorf("your account cannot see this channel. Make sure your logged-in account is an admin of it (and that you joined it), then run /approveall again")
+	}
+	if channelTitle == "" {
+		channelTitle = "the channel"
+	}
+	imps, hs, nm, err := fetchPendingJoinRequestersWith(ctx, api, peer)
+	if err != nil {
+		return 0, 0, fmt.Errorf("list join requests: %w\nYour account needs admin rights in this channel", err)
+	}
+	return approveJoinersWith(ctx, api, peer, imps, hs, nm, channelTitle)
 }
 
 // isUserInForceChannel checks live whether the user is currently a member of
@@ -1082,6 +1491,12 @@ func (t termAuth) SignUp(_ context.Context) (auth.UserInfo, error) {
 	return auth.UserInfo{}, fmt.Errorf("sign up not supported")
 }
 
+// per-user login: shared app credentials (set in main)
+var (
+	apiIDValue  int
+	apiHashValue string
+)
+
 func main() {
 	if err := godotenv.Load(); err != nil {
 		log.Println("Note: No .env file found or failed to load. Using environment variables.")
@@ -1106,6 +1521,8 @@ func main() {
 	}
 
 	apiID, err := strconv.Atoi(apiIDStr)
+	apiIDValue = apiID
+	apiHashValue = apiHash
 	if err != nil {
 		log.Fatalf("Invalid API_ID: %v", err)
 	}
@@ -1184,6 +1601,30 @@ func main() {
 			return nil
 		}
 
+		// Feed per-user account login flow (phone / code / password).
+		if _, isPriv := msg.PeerID.(*tg.PeerUser); isPriv {
+			if handleUserLoginInput(peerUserID, msg.Message) {
+				return nil
+			}
+		}
+
+		if strings.HasPrefix(msg.Message, "/login") {
+			if _, isPriv := msg.PeerID.(*tg.PeerUser); isPriv {
+				startUserLogin(peerUserID)
+			}
+			return nil
+		}
+		if strings.HasPrefix(msg.Message, "/logout") {
+			if _, isPriv := msg.PeerID.(*tg.PeerUser); isPriv {
+				if logoutUser(peerUserID) {
+					replyUserPM(peerUserID, "🔓 Logged out. Your session was disconnected and deleted.")
+				} else {
+					replyUserPM(peerUserID, "You are not logged in.")
+				}
+			}
+			return nil
+		}
+
 		// Feed admin broadcast draft composition (per-admin state machine).
 		if broadcastDraftInput(ctx, e, peerUserID, msg) {
 			return nil
@@ -1213,32 +1654,57 @@ func main() {
 			sender := message.NewSender(botClient.API())
 
 			if _, isPrivate := msg.PeerID.(*tg.PeerUser); isPrivate {
-				// Non-admins need one-time access approval from the owner.
+				// Free for all: admins use the shared userbot, everyone
+				// else approves with their OWN logged-in account.
+				argID := parseApproveChannelArg(msg.Message)
 				if !canUseApproveAll(peerUserID) {
-					_, _ = sender.Answer(e, update).Markup(accessGateMarkup()).StyledText(ctx, accessGateText()...)
-					return nil
-				}
-				// PM /approveall targets the configured force-join channel.
-				// Whenever pending requests cannot be purged right away
-				// (bot/userbot not admin there yet), reply with the
-				// Tutorial + Promote Userbot inline buttons.
-				c := findChannelFor(ctx, botClient.API())
-				if c == nil {
-					text := []styling.StyledTextOption{
-						styling.Bold(t(peerUserID, "approveall_private")),
+					if ensureUserClient(peerUserID) == nil {
+						_, _ = sender.Answer(e, update).Markup(accessGateMarkup()).StyledText(ctx, accessGateText()...)
+						return nil
 					}
-					_, _ = sender.Answer(e, update).Markup(promoteErrorMarkup(nil)).StyledText(ctx, text...)
-					return nil
 				}
-				target := &tg.InputChannel{ChannelID: c.ID, AccessHash: c.AccessHash}
-				approved, failed, aerr := runApproveAllForChannel(ctx, target, c.ID, c.Title, peerUserID)
+
+				var targetID int64
+				var target *tg.InputChannel
+				if isAdmin(peerUserID) {
+					c := findChannelFor(ctx, botClient.API())
+					if c == nil {
+						text := []styling.StyledTextOption{
+							styling.Bold(t(peerUserID, "approveall_private")),
+						}
+						_, _ = sender.Answer(e, update).Markup(promoteErrorMarkup(nil)).StyledText(ctx, text...)
+						return nil
+					}
+					targetID = c.ID
+					target = &tg.InputChannel{ChannelID: c.ID, AccessHash: c.AccessHash}
+				} else {
+					targetID = argID
+					if targetID == 0 {
+						targetID = channelIDEnv
+					}
+					if targetID == 0 {
+						text := []styling.StyledTextOption{
+							styling.Bold("Send /approveall -100XXXXXXXXXX (your channel ID) or run /approveall inside the channel."),
+						}
+						_, _ = sender.Answer(e, update).StyledText(ctx, text...)
+						return nil
+					}
+				}
+
+				var approved, failed int
+				var aerr error
+				if isAdmin(peerUserID) {
+					approved, failed, aerr = runApproveAllForChannel(ctx, target, targetID, "", peerUserID)
+				} else {
+					approved, failed, aerr = runApproveAllOwnAccount(ctx, getUserClient(peerUserID).API(), targetID, "")
+				}
 				if aerr != nil {
 					text := []styling.StyledTextOption{
 						styling.Bold("❌ " + aerr.Error()),
 					}
 					var pErr *promoteNeededError
 					if errors.As(aerr, &pErr) {
-						_, _ = sender.Answer(e, update).Markup(promoteErrorMarkup(c)).StyledText(ctx, text...)
+						_, _ = sender.Answer(e, update).Markup(promoteErrorMarkup(nil)).StyledText(ctx, text...)
 					} else {
 						_, _ = sender.Answer(e, update).StyledText(ctx, text...)
 					}
@@ -1553,7 +2019,9 @@ func main() {
 			return nil
 		}
 
-		log.Printf("/approveall received in channel %d", msg.PeerID.(*tg.PeerChannel).ChannelID)
+		if pcLog, okLog := msg.PeerID.(*tg.PeerChannel); okLog {
+			log.Printf("/approveall received in channel %d", pcLog.ChannelID)
+		}
 
 		sender := message.NewSender(botClient.API())
 
@@ -1579,10 +2047,34 @@ func main() {
 			senderID = fu.UserID
 		}
 
-		// Non-admins need one-time access approval from the owner.
+		// Free for all: admins use the shared userbot, everyone else
+		// approves with their OWN logged-in account.
 		if !canUseApproveAll(senderID) {
-			if _, err := sender.To(replyPeer).Markup(accessGateMarkup()).StyledText(ctx, accessGateText()...); err != nil {
-				log.Printf("approveall gate reply failed: %v", err)
+			if ensureUserClient(senderID) == nil {
+				if _, err := sender.To(replyPeer).Markup(accessGateMarkup()).StyledText(ctx, accessGateText()...); err != nil {
+					log.Printf("approveall gate reply failed: %v", err)
+				}
+				return nil
+			}
+		}
+
+		if !isAdmin(senderID) {
+			approved, failed, aerr := runApproveAllOwnAccount(ctx, getUserClient(senderID).API(), p.ChannelID, channelTitle)
+			if aerr != nil {
+				text := []styling.StyledTextOption{
+					styling.Bold("❌ " + aerr.Error()),
+				}
+				if _, err := sender.To(replyPeer).StyledText(ctx, text...); err != nil {
+					log.Printf("approveall error reply failed: %v", err)
+				}
+				return nil
+			}
+			resultMsg := fmt.Sprintf(t(senderID, "approveall_result"), approved, failed)
+			text := []styling.StyledTextOption{
+				styling.Bold(resultMsg),
+			}
+			if _, err := sender.To(replyPeer).StyledText(ctx, text...); err != nil {
+				log.Printf("approveall result reply failed: %v", err)
 			}
 			return nil
 		}
@@ -1752,6 +2244,23 @@ func main() {
 				firstName = user.FirstName
 			}
 			text, markup = startScreen(ctx, update.UserID, firstName, resolveVerified(ctx, update.UserID))
+
+		} else if data == "user_login" {
+			startUserLogin(update.UserID)
+			text = []styling.StyledTextOption{
+				styling.Bold("🔐 Starting login... check the messages below."),
+			}
+
+		} else if data == "user_logout" {
+			if logoutUser(update.UserID) {
+				text = []styling.StyledTextOption{
+					styling.Bold("🔓 Logged out. Your session was disconnected and deleted."),
+				}
+			} else {
+				text = []styling.StyledTextOption{
+					styling.Bold("You are not logged in."),
+				}
+			}
 
 		} else if data == "req_access" {
 			// User tapped "Request Access".
@@ -3067,11 +3576,36 @@ var (
 	ubPeersAt time.Time
 )
 
-// isApproveAllCmd matches both /approveall and /approve all.
+// isApproveAllCmd matches /approveall, /approve all, and both with a
+// trailing channel-ID argument (e.g. "/approveall -1001234567890").
 func isApproveAllCmd(text string) bool {
 	t := strings.ToLower(strings.TrimSpace(text))
 	return t == "/approveall" || strings.HasPrefix(t, "/approveall@") ||
-		t == "/approve all" || strings.HasPrefix(t, "/approve all@")
+		strings.HasPrefix(t, "/approveall ") ||
+		t == "/approve all" || strings.HasPrefix(t, "/approve all@") ||
+		strings.HasPrefix(t, "/approve all ")
+}
+
+// parseApproveChannelArg extracts an optional "-100..." channel ID argument
+// from an /approveall command. Returns 0 when absent.
+func parseApproveChannelArg(text string) int64 {
+	f := strings.Fields(text)
+	if len(f) < 2 {
+		return 0
+	}
+	last := f[len(f)-1]
+	id, err := strconv.ParseInt(last, 10, 64)
+	if err != nil {
+		return 0
+	}
+	// Telegram channel IDs are sent as -100XXXXXXXXXX; strip the -100 pad.
+	if id <= -1000000000000 {
+		return -id - 1000000000000
+	}
+	if id > 0 {
+		return id
+	}
+	return 0
 }
 
 // userbotLookupChannel returns the userbot-side InputPeer for a chat ID,
@@ -3288,8 +3822,16 @@ func runApproveAllForChannel(ctx context.Context, botChannel tg.InputChannelClas
 // callback button. The DM is ALWAYS sent by the bot (which knows the user's
 // session peer) - the userbot never DMs anyone first.
 func approveJoiners(ctx context.Context, peer tg.InputPeerClass, importers []tg.ChatInviteImporter, hashes map[int64]int64, names map[int64]string, channelTitle string) (approved, failed int) {
+	return approveJoinersWith(ctx, userbotClient.API(), peer, importers, hashes, names, channelTitle)
+}
+
+// approveJoinersWith approves every listed join requester via the given
+// client (shared userbot OR a user's own logged-in account) and sends each
+// approved user the acceptance DM with the "Im Not A Robot" callback button.
+// The DM is ALWAYS sent by the bot - no user session ever DMs anyone first.
+func approveJoinersWith(ctx context.Context, approveAPI *tg.Client, peer tg.InputPeerClass, importers []tg.ChatInviteImporter, hashes map[int64]int64, names map[int64]string, channelTitle string) (approved, failed int) {
 	for _, req := range importers {
-		if _, err := userbotClient.API().MessagesHideChatJoinRequest(ctx, &tg.MessagesHideChatJoinRequestRequest{
+		if _, err := approveAPI.MessagesHideChatJoinRequest(ctx, &tg.MessagesHideChatJoinRequestRequest{
 			Peer:     peer,
 			UserID:   &tg.InputUser{UserID: req.UserID, AccessHash: hashes[req.UserID]},
 			Approved: true,
