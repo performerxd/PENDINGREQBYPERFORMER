@@ -107,8 +107,8 @@ func loadSupabaseStore(ctx context.Context) {
 	storeMutex.Lock()
 	defer storeMutex.Unlock()
 
-	verifiedUsers = make(map[int64]struct{})
-	adminUsers = make(map[int64]struct{})
+	newVerified := make(map[int64]struct{})
+	newAdmins := make(map[int64]struct{})
 
 	lastID := int64(0)
 	for {
@@ -116,15 +116,17 @@ func loadSupabaseStore(ctx context.Context) {
 		path := fmt.Sprintf("/rest/v1/%s?select=user_id,is_admin,verified_at&order=user_id.asc&user_id=gt.%d&limit=%d",
 			supabaseTable, lastID, supabasePageSz)
 		if err := supabaseRequest(ctx, http.MethodGet, path, nil, &rows); err != nil {
-			log.Printf("Supabase load failed at user_id>%d: %v", lastID, err)
+			// Keep the previously loaded maps intact - never leave the bot
+			// with zero users/admins because of a transient failure.
+			log.Printf("Supabase load failed at user_id>%d: %v (keeping previous in-memory state)", lastID, err)
 			return
 		}
 		for _, r := range rows {
 			if r.VerifiedAt != nil {
-				verifiedUsers[r.UserID] = struct{}{}
+				newVerified[r.UserID] = struct{}{}
 			}
 			if r.IsAdmin {
-				adminUsers[r.UserID] = struct{}{}
+				newAdmins[r.UserID] = struct{}{}
 			}
 			if r.UserID > lastID {
 				lastID = r.UserID
@@ -134,6 +136,8 @@ func loadSupabaseStore(ctx context.Context) {
 			break
 		}
 	}
+	verifiedUsers = newVerified
+	adminUsers = newAdmins
 
 	// Ensure configured admins (ADMIN_USER_IDS env + legacy data/admins.txt)
 	// always exist in Supabase. Runs on every startup so a lost admin flag

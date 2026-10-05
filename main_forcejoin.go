@@ -521,12 +521,26 @@ func joinURL(ctx context.Context) string {
 func isAdmin(userID int64) bool {
 	if supabaseEnabled {
 		storeMutex.Lock()
-		defer storeMutex.Unlock()
-		if adminUsers == nil {
-			return false
-		}
 		_, exists := adminUsers[userID]
-		return exists
+		storeMutex.Unlock()
+		if exists {
+			return true
+		}
+		// Fallback: configured admins (ADMIN_USER_IDS env + legacy
+		// data/admins.txt) are ALWAYS admins, even if the Supabase load
+		// failed at startup or the flag was wiped. The owner can never be
+		// locked out of admin features.
+		for _, id := range readEnvAdminIDs() {
+			if id == userID {
+				return true
+			}
+		}
+		for _, id := range readLegacyAdminIDs() {
+			if id == userID {
+				return true
+			}
+		}
+		return false
 	}
 
 	dataDir := "data"
