@@ -1139,7 +1139,7 @@ func ensureUserClient(userID int64) *telegram.Client {
 // userLookupChannel resolves a channel peer with the given user session
 // (access hashes are session-specific). Scans the user's dialogs.
 func userLookupChannel(ctx context.Context, api *tg.Client, id int64) tg.InputPeerClass {
-	offset := &tg.InputPeerEmpty{}
+	var offset tg.InputPeerClass = &tg.InputPeerEmpty{}
 	for page := 0; page < 20; page++ {
 		result, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
 			OffsetPeer: offset,
