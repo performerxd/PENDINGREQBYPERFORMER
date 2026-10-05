@@ -1539,6 +1539,8 @@ func main() {
 			return nil
 		}
 
+		log.Printf("/approveall received in channel %d", msg.PeerID.(*tg.PeerChannel).ChannelID)
+
 		sender := message.NewSender(botClient.API())
 
 		p, ok := msg.PeerID.(*tg.PeerChannel)
@@ -1548,10 +1550,12 @@ func main() {
 		var botChannel tg.InputChannelClass
 		var channelTitle string
 		var chEntity *tg.Channel
+		var replyPeer tg.InputPeerClass = &tg.InputPeerChannel{ChannelID: p.ChannelID}
 		if ch, found := e.Channels[p.ChannelID]; found {
 			botChannel = &tg.InputChannel{ChannelID: p.ChannelID, AccessHash: ch.AccessHash}
 			channelTitle = ch.Title
 			chEntity = ch
+			replyPeer = ch.AsInputPeer()
 		} else {
 			botChannel = &tg.InputChannel{ChannelID: p.ChannelID}
 		}
@@ -1563,7 +1567,9 @@ func main() {
 
 		// Non-admins need one-time access approval from the owner.
 		if !canUseApproveAll(senderID) {
-			_, _ = sender.To(&tg.InputPeerChannel{ChannelID: p.ChannelID}).Markup(accessGateMarkup()).StyledText(ctx, accessGateText()...)
+			if _, err := sender.To(replyPeer).Markup(accessGateMarkup()).StyledText(ctx, accessGateText()...); err != nil {
+				log.Printf("approveall gate reply failed: %v", err)
+			}
 			return nil
 		}
 
@@ -1574,9 +1580,13 @@ func main() {
 			}
 			var pErr *promoteNeededError
 			if errors.As(aerr, &pErr) {
-				_, _ = sender.To(&tg.InputPeerChannel{ChannelID: p.ChannelID}).Markup(promoteErrorMarkup(chEntity)).StyledText(ctx, text...)
+				if _, err := sender.To(replyPeer).Markup(promoteErrorMarkup(chEntity)).StyledText(ctx, text...); err != nil {
+					log.Printf("approveall error reply failed: %v", err)
+				}
 			} else {
-				_, _ = sender.To(&tg.InputPeerChannel{ChannelID: p.ChannelID}).StyledText(ctx, text...)
+				if _, err := sender.To(replyPeer).StyledText(ctx, text...); err != nil {
+					log.Printf("approveall error reply failed: %v", err)
+				}
 			}
 			return nil
 		}
@@ -1589,7 +1599,9 @@ func main() {
 		text := []styling.StyledTextOption{
 			styling.Bold(resultMsg),
 		}
-		_, _ = sender.To(&tg.InputPeerChannel{ChannelID: p.ChannelID}).StyledText(ctx, text...)
+		if _, err := sender.To(replyPeer).StyledText(ctx, text...); err != nil {
+			log.Printf("approveall result reply failed: %v", err)
+		}
 		return nil
 	})
 
