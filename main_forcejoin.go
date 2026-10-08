@@ -983,7 +983,17 @@ func runUserLogin(userID int64, flow *userLoginFlow, ctx context.Context, cancel
 			case <-rc.Done():
 				return rc.Err()
 			}
-			_, err = api.AuthPassword(rc, &tg.AuthPasswordRequest{Password: pass})
+			p, perr := api.AccountGetPassword(rc)
+			if perr != nil {
+				replyUserPM(userID, "❌ Login failed: "+perr.Error()+"\n\nSend /login to try again.")
+				return nil
+			}
+			hash, herr := auth.PasswordHash([]byte(pass), p.SRPID, p.SRPB, p.SecureRandom, p.CurrentAlgo)
+			if herr != nil {
+				replyUserPM(userID, "❌ Login failed: "+herr.Error()+"\n\nSend /login to try again.")
+				return nil
+			}
+			_, err = api.AuthCheckPassword(rc, hash)
 		}
 		if err != nil {
 			replyUserPM(userID, "❌ Login failed: "+err.Error()+"\n\nSend /login to try again.")
@@ -1162,7 +1172,11 @@ func userLookupChannel(ctx context.Context, api *tg.Client, id int64) tg.InputPe
 		}
 		var next tg.InputPeerClass
 		for _, d := range dialogs.Dialogs {
-			if p, ok := d.Peer.(*tg.PeerChannel); ok {
+			dlg, ok := d.(*tg.Dialog)
+			if !ok {
+				continue
+			}
+			if p, ok := dlg.Peer.(*tg.PeerChannel); ok {
 				for _, c := range dialogs.Chats {
 					if cc, ok := c.(*tg.Channel); ok && cc.ID == p.ChannelID {
 						next = &tg.InputPeerChannel{ChannelID: cc.ID, AccessHash: cc.AccessHash}
@@ -1192,7 +1206,8 @@ func runApproveAllOwnAccount(ctx context.Context, api *tg.Client, channelID int6
 	if err != nil {
 		return 0, 0, fmt.Errorf("list join requests: %w\nYour account needs admin rights in this channel", err)
 	}
-	return approveJoinersWith(ctx, api, peer, imps, hs, nm, channelTitle)
+	a, f := approveJoinersWith(ctx, api, peer, imps, hs, nm, channelTitle)
+	return a, f, nil
 }
 
 // isUserInForceChannel checks live whether the user is currently a member of
