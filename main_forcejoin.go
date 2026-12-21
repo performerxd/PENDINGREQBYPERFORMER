@@ -539,7 +539,7 @@ func joinURL(ctx context.Context) string {
 }
 
 func isAdmin(userID int64) bool {
-	if supabaseEnabled {
+	if pgEnabled {
 		storeMutex.Lock()
 		_, exists := adminUsers[userID]
 		storeMutex.Unlock()
@@ -547,7 +547,7 @@ func isAdmin(userID int64) bool {
 			return true
 		}
 		// Fallback: configured admins (ADMIN_USER_IDS env + legacy
-		// data/admins.txt) are ALWAYS admins, even if the Supabase load
+		// data/admins.txt) are ALWAYS admins, even if the Postgres load
 		// failed at startup or the flag was wiped. The owner can never be
 		// locked out of admin features.
 		for _, id := range readEnvAdminIDs() {
@@ -713,7 +713,7 @@ func consumeAccessCredit(userID int64) bool {
 	return true
 }
 
-// allAdminIDs lists every configured admin (env + Supabase/legacy file).
+// allAdminIDs lists every configured admin (env + Postgres/legacy file).
 func allAdminIDs() []int64 {
 	seen := make(map[int64]struct{})
 	var ids []int64
@@ -730,7 +730,7 @@ func allAdminIDs() []int64 {
 	for _, id := range readEnvAdminIDs() {
 		add(id)
 	}
-	if supabaseEnabled {
+	if pgEnabled {
 		storeMutex.Lock()
 		for id := range adminUsers {
 			add(id)
@@ -1308,9 +1308,9 @@ func markUserVerified(userID int64) {
 		return
 	}
 
-	if supabaseEnabled {
+	if pgEnabled {
 		// Persist first so a failure is visible, then cache in memory.
-		supabaseMarkVerified(userID)
+		pgMarkVerified(userID)
 		verifiedUsers[userID] = struct{}{}
 		return
 	}
@@ -1544,11 +1544,11 @@ func main() {
 
 	dispatcher := tg.NewUpdateDispatcher()
 
-	// Storage: Supabase when configured, otherwise legacy data/ files
-	// with the optional GitHub backup.
-	if initSupabaseStore() {
-		loadSupabaseStore(context.Background())
-		log.Println("Storage backend: Supabase")
+	// Storage: self-hosted PostgreSQL when DATABASE_URL is configured,
+	// otherwise legacy data/ files with the optional GitHub backup.
+	if initPGStore() {
+		loadPGStore(context.Background())
+		log.Println("Storage backend: PostgreSQL")
 	} else {
 		backupMgr := NewBackupManager(context.Background())
 		if err := backupMgr.Start(); err != nil {

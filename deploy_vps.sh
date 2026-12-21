@@ -56,8 +56,7 @@ ask "CHANNEL_ID (private force-join channel, like -100...)" "$(get_env CHANNEL_I
 ask "CHANNEL_INVITE_LINK (optional)" "$(get_env CHANNEL_INVITE_LINK)" CHANNEL_INVITE_LINK
 ask "ADMIN_USER_IDS (your Telegram ID)" "$(get_env ADMIN_USER_IDS)" ADMIN_USER_IDS
 ask "USERBOT_PHONE (optional, international format)" "$(get_env USERBOT_PHONE)" USERBOT_PHONE
-ask "SUPABASE_URL (optional)" "$(get_env SUPABASE_URL)" SUPABASE_URL
-ask "SUPABASE_SERVICE_KEY (optional)" "$(get_env SUPABASE_SERVICE_KEY)" SUPABASE_SERVICE_KEY
+ask "DATABASE_URL (PostgreSQL DSN; empty = legacy data/ files)" "$(get_env DATABASE_URL)" DATABASE_URL
 ask "TUTORIAL_URL (optional, shown on Tutorial button)" "$(get_env TUTORIAL_URL)" TUTORIAL_URL
 
 set_env API_ID "$API_ID"
@@ -67,8 +66,7 @@ set_env CHANNEL_ID "$CHANNEL_ID"
 set_env CHANNEL_INVITE_LINK "$CHANNEL_INVITE_LINK"
 set_env ADMIN_USER_IDS "$ADMIN_USER_IDS"
 set_env USERBOT_PHONE "$USERBOT_PHONE"
-set_env SUPABASE_URL "$SUPABASE_URL"
-set_env SUPABASE_SERVICE_KEY "$SUPABASE_SERVICE_KEY"
+set_env DATABASE_URL "$DATABASE_URL"
 set_env TUTORIAL_URL "$TUTORIAL_URL"
 chmod 600 .env
 
