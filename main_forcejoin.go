@@ -1186,38 +1186,129 @@ func userLookupChannel(ctx context.Context, api *tg.Client, id int64) tg.InputPe
 	return nil
 }
 
-// runApproveAllOwnAccount approves pending join requests in a channel/group
-// using the requester's OWN logged-in Telegram account, then leaves the chat.
-func runApproveAllOwnAccount(ctx context.Context, api *tg.Client, channelID int64, channelTitle string) (int, int, error) {
+// runApproveAllOwnAccount approves every pending join request in a channel/group
+// using the requester's OWN logged-in Telegram account. The account stays in the
+// chat (it never leaves). Only chats where this bot is an admin are allowed.
+// It keeps fetching and approving in rounds until no pending requests remain.
+func runApproveAllOwnAccount(ctx context.Context, api *tg.Client, channelID int64, channelTitle string, progress func(approved, failed, round int)) (int, int, error) {
 	peer := userLookupChannel(ctx, api, channelID)
 	if peer == nil {
 		return 0, 0, fmt.Errorf("your account cannot see this chat anymore. Re-send /approveall to refresh the list")
 	}
+	if !botIsAdminInPeer(ctx, api, peer) {
+		return 0, 0, fmt.Errorf("the bot is not an admin in this chat, so /approveall is disabled here. Add the bot as an admin first")
+	}
 	if channelTitle == "" {
 		channelTitle = "the chat"
 	}
-	imps, hs, nm, err := fetchPendingJoinRequestersWith(ctx, api, peer)
-	if err != nil {
-		return 0, 0, fmt.Errorf("list join requests: %w\nYour account needs admin rights in this chat", err)
-	}
-	a, f := approveJoinersWith(ctx, api, peer, imps, hs, nm, channelTitle)
 
-	// Cleanup: leave the channel/group automatically after approving.
-	// Channel owners cannot leave — that error is harmless and ignored.
+	totalApproved, totalFailed := 0, 0
+	for round := 1; round <= 100; round++ {
+		imps, hs, nm, err := fetchPendingJoinRequestersWith(ctx, api, peer)
+		if err != nil {
+			if round == 1 {
+				return 0, 0, fmt.Errorf("list join requests: %w\nYour account needs admin rights in this chat", err)
+			}
+			break
+		}
+		if len(imps) == 0 {
+			break
+		}
+		a, f := approveJoinersWith(ctx, api, peer, imps, hs, nm, channelTitle)
+		totalApproved += a
+		totalFailed += f
+		if progress != nil {
+			progress(totalApproved, totalFailed, round)
+		}
+		if a == 0 {
+			break
+		}
+	}
+
+	// Announce completion inside the channel/group once requests were approved.
+	if totalApproved > 0 {
+		notice := fmt.Sprintf("✅ Pending join requests approved.\n\nApproved: %d\nFailed: %d", totalApproved, totalFailed)
+		if _, err := message.NewSender(api).To(peer).StyledText(ctx, styling.Bold(notice)); err != nil {
+			log.Printf("approveall: channel notice failed in %d: %v", channelID, err)
+		}
+	}
+	return totalApproved, totalFailed, nil
+}
+
+// resolveBotUser resolves this bot's own user object through the given client.
+func resolveBotUser(ctx context.Context, api *tg.Client) *tg.User {
+	name := strings.TrimPrefix(strings.TrimSpace(botUsername), "@")
+	if name == "" {
+		return nil
+	}
+	res, err := api.ContactsResolveUsername(ctx, name)
+	if err != nil {
+		return nil
+	}
+	for _, u := range res.Users {
+		if uu, ok := u.(*tg.User); ok && strings.EqualFold(uu.Username, name) {
+			return uu
+		}
+	}
+	return nil
+}
+
+// botIsAdminInPeer reports whether this bot is an admin (or owner) of the chat.
+func botIsAdminInPeer(ctx context.Context, api *tg.Client, peer tg.InputPeerClass) bool {
+	bot := resolveBotUser(ctx, api)
+	if bot == nil {
+		return false
+	}
+	return botIsAdminInPeerWithBot(ctx, api, peer, bot)
+}
+
+func botIsAdminInPeerWithBot(ctx context.Context, api *tg.Client, peer tg.InputPeerClass, bot *tg.User) bool {
 	switch p := peer.(type) {
 	case *tg.InputPeerChannel:
-		if _, lerr := api.ChannelsLeaveChannel(ctx, &tg.InputChannel{ChannelID: p.ChannelID, AccessHash: p.AccessHash}); lerr != nil {
-			log.Printf("approveall: leave channel %d failed: %v", channelID, lerr)
+		res, err := api.ChannelsGetParticipant(ctx, &tg.ChannelsGetParticipantRequest{
+			Channel:     &tg.InputChannel{ChannelID: p.ChannelID, AccessHash: p.AccessHash},
+			Participant: &tg.InputPeerUser{UserID: bot.ID, AccessHash: bot.AccessHash},
+		})
+		if err != nil || res == nil || res.Participant == nil {
+			return false
 		}
+		switch res.Participant.(type) {
+		case *tg.ChannelParticipantAdmin, *tg.ChannelParticipantCreator:
+			return true
+		}
+		return false
 	case *tg.InputPeerChat:
-		if _, lerr := api.MessagesDeleteChatUser(ctx, &tg.MessagesDeleteChatUserRequest{
-			ChatID: p.ChatID,
-			UserID: &tg.InputUserSelf{},
-		}); lerr != nil {
-			log.Printf("approveall: leave group %d failed: %v", channelID, lerr)
+		return isBasicGroupBotAdmin(ctx, api, p.ChatID, bot.ID)
+	}
+	return false
+}
+
+func isBasicGroupBotAdmin(ctx context.Context, api *tg.Client, chatID, botID int64) bool {
+	full, err := api.MessagesGetFullChat(ctx, chatID)
+	if err != nil {
+		return false
+	}
+	cf, ok := full.FullChat.(*tg.ChatFull)
+	if !ok {
+		return false
+	}
+	parts, ok := cf.Participants.(*tg.ChatParticipants)
+	if !ok {
+		return false
+	}
+	for _, p := range parts.Participants {
+		switch v := p.(type) {
+		case *tg.ChatParticipantCreator:
+			if v.UserID == botID {
+				return true
+			}
+		case *tg.ChatParticipantAdmin:
+			if v.UserID == botID {
+				return true
+			}
 		}
 	}
-	return a, f, nil
+	return false
 }
 
 // userAdminChat is one channel/supergroup/basic group where the logged-in
@@ -1266,10 +1357,15 @@ func isBasicGroupAdmin(ctx context.Context, api *tg.Client, chatID, selfID int64
 }
 
 // listUserAdminChats scans the logged-in account's dialogs and returns every
-// channel/supergroup/group where that account is an admin.
+// channel/supergroup/group where BOTH that account and this bot are admins.
 func listUserAdminChats(ctx context.Context, api *tg.Client, selfID int64) []userAdminChat {
 	var out []userAdminChat
 	seen := map[int64]struct{}{}
+	bot := resolveBotUser(ctx, api)
+	if bot == nil {
+		log.Printf("listUserAdminChats: could not resolve bot @%s", botUsername)
+		return out
+	}
 	var offset tg.InputPeerClass = &tg.InputPeerEmpty{}
 
 	for page := 0; page < 5; page++ {
@@ -1297,6 +1393,10 @@ func listUserAdminChats(ctx context.Context, api *tg.Client, selfID int64) []use
 				if _, dup := seen[c.ID]; dup {
 					continue
 				}
+				// The bot must also be an admin in this chat.
+				if !botIsAdminInPeerWithBot(ctx, api, &tg.InputPeerChannel{ChannelID: c.ID, AccessHash: c.AccessHash}, bot) {
+					continue
+				}
 				seen[c.ID] = struct{}{}
 				out = append(out, userAdminChat{ID: c.ID, Title: c.Title, IsChannel: true, Creator: c.Creator})
 			case *tg.Chat:
@@ -1307,7 +1407,7 @@ func listUserAdminChats(ctx context.Context, api *tg.Client, selfID int64) []use
 				if _, dup := seen[key]; dup {
 					continue
 				}
-				if isBasicGroupAdmin(ctx, api, c.ID, selfID) {
+				if isBasicGroupAdmin(ctx, api, c.ID, selfID) && isBasicGroupBotAdmin(ctx, api, c.ID, bot.ID) {
 					seen[key] = struct{}{}
 					out = append(out, userAdminChat{ID: key, Title: c.Title})
 				}
@@ -1638,13 +1738,13 @@ func main() {
 				chats := listUserAdminChats(ctx, client.API(), peerUserID)
 				if len(chats) == 0 {
 					text := []styling.StyledTextOption{
-						styling.Bold("❌ No channels or groups found where your Telegram account is an admin.\n\nMake sure your account is an admin (with 'Invite Users' permission) in at least one channel or group, then send /approveall again."),
+						styling.Bold(fmt.Sprintf("❌ No channels or groups found where both your Telegram account and @%s are admins.\n\nAdd @%s as an admin (with 'Invite Users' permission) in the channel/group, make sure your own account is an admin there too, then send /approveall again.", strings.TrimPrefix(botUsername, "@"), strings.TrimPrefix(botUsername, "@"))),
 					}
 					_, _ = sender.Answer(e, update).StyledText(ctx, text...)
 					return nil
 				}
 				text := []styling.StyledTextOption{
-					styling.Bold("📋 Select a channel or group below to approve all pending join requests with your account.\n\nYour account will leave the chat automatically after approving."),
+					styling.Bold(fmt.Sprintf("📋 Select a channel or group below where both your account and @%s are admins.\n\nI will keep approving pending requests until none are left. Your account stays in the chat (it will not leave), and a confirmation is posted in the chat when done.", strings.TrimPrefix(botUsername, "@"))),
 				}
 				_, err := sender.Answer(e, update).Markup(userAdminChatsMarkup(chats)).StyledText(ctx, text...)
 				return err
@@ -1669,7 +1769,7 @@ func main() {
 			if ch, found := e.Channels[p.ChannelID]; found {
 				channelTitle = ch.Title
 			}
-			approved, failed, aerr := runApproveAllOwnAccount(ctx, client.API(), p.ChannelID, channelTitle)
+			approved, failed, aerr := runApproveAllOwnAccount(ctx, client.API(), p.ChannelID, channelTitle, nil)
 			if aerr != nil {
 				text := []styling.StyledTextOption{
 					styling.Bold("❌ " + aerr.Error()),
@@ -1945,7 +2045,7 @@ func main() {
 		}
 
 		// /approveall in a channel/group: requires the sender's own logged-in
-		// account, which approves pending requests and then leaves the chat.
+		// account and the bot to be an admin; the account stays in the chat.
 		client := ensureUserClient(senderID)
 		if client == nil {
 			if _, err := sender.To(replyPeer).Markup(accessGateMarkup()).StyledText(ctx, accessGateText()...); err != nil {
@@ -1953,7 +2053,7 @@ func main() {
 			}
 			return nil
 		}
-		approved, failed, aerr := runApproveAllOwnAccount(ctx, client.API(), p.ChannelID, channelTitle)
+		approved, failed, aerr := runApproveAllOwnAccount(ctx, client.API(), p.ChannelID, channelTitle, nil)
 		if aerr != nil {
 			text := []styling.StyledTextOption{
 				styling.Bold("❌ " + aerr.Error()),
@@ -2206,15 +2306,22 @@ func main() {
 					replyUserPM(uid, "🔐 Login required. Tap Login and connect your Telegram account, then send /approveall again.")
 					return
 				}
-				replyUserPM(uid, "⏳ Approving all pending join requests...")
-				bgCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+				replyUserPM(uid, "⏳ Approving all pending join requests... I will keep going until every pending request is handled — do not stop the bot or log out while this runs.")
+				bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 				defer cancel()
-				approved, failed, aerr := runApproveAllOwnAccount(bgCtx, client.API(), chatID, "")
+				progress := func(total, failed, round int) {
+					replyUserPM(uid, fmt.Sprintf("⏳ Still approving — round %d done: %d approved, %d failed so far. Keep the bot running; continuing until no pending requests remain.", round, total, failed))
+				}
+				approved, failed, aerr := runApproveAllOwnAccount(bgCtx, client.API(), chatID, "", progress)
 				if aerr != nil {
 					replyUserPM(uid, "❌ "+aerr.Error())
 					return
 				}
-				replyUserPM(uid, fmt.Sprintf("✅ Approved %d pending request(s) (%d failed).\n\nYour account left the chat automatically.", approved, failed))
+				if approved == 0 && failed == 0 {
+					replyUserPM(uid, "✅ No pending join requests were found. Nothing to approve.")
+					return
+				}
+				replyUserPM(uid, fmt.Sprintf("✅ Done. Approved %d pending request(s) (%d failed).\n\nYour account stayed in the chat and a confirmation message was posted there.", approved, failed))
 			}()
 			return nil
 
