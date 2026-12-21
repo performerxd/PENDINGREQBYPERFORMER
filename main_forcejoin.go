@@ -849,13 +849,155 @@ func registerUserClient(userID int64, client *telegram.Client, cancel context.Ca
 
 // replyUserPM sends a bold text DM from the BOT to a user.
 func replyUserPM(userID int64, text string) {
+	replyUserPMWithMarkup(userID, text, nil)
+}
+
+// replyUserPMWithMarkup sends a bold text DM from the BOT with optional inline buttons.
+func replyUserPMWithMarkup(userID int64, text string, markup *tg.ReplyInlineMarkup) {
 	trackMu.Lock()
 	peer := userPeers[userID]
 	trackMu.Unlock()
 	if peer == nil {
 		peer = &tg.InputPeerUser{UserID: userID}
 	}
-	_, _ = message.NewSender(botClient.API()).To(peer).StyledText(context.Background(), styling.Bold(text))
+	req := message.NewSender(botClient.API()).To(peer)
+	if markup != nil {
+		_, _ = req.Markup(markup).StyledText(context.Background(), styling.Bold(text))
+	} else {
+		_, _ = req.StyledText(context.Background(), styling.Bold(text))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Running /approveall jobs (for the Stop button in PM and channels)
+// ---------------------------------------------------------------------------
+
+type approveJob struct {
+	UserID int64
+	ChatID int64
+	cancel context.CancelFunc
+}
+
+var (
+	approveJobsMu sync.Mutex
+	approveJobs   = make(map[int64]*approveJob)
+)
+
+func registerApproveJob(userID, chatID int64, cancel context.CancelFunc) (*approveJob, bool) {
+	approveJobsMu.Lock()
+	defer approveJobsMu.Unlock()
+	if _, busy := approveJobs[userID]; busy {
+		return nil, false
+	}
+	job := &approveJob{UserID: userID, ChatID: chatID, cancel: cancel}
+	approveJobs[userID] = job
+	return job, true
+}
+
+func unregisterApproveJob(job *approveJob) {
+	approveJobsMu.Lock()
+	defer approveJobsMu.Unlock()
+	if cur, ok := approveJobs[job.UserID]; ok && cur == job {
+		delete(approveJobs, job.UserID)
+	}
+}
+
+func stopApproveJob(userID int64) bool {
+	approveJobsMu.Lock()
+	job := approveJobs[userID]
+	approveJobsMu.Unlock()
+	if job == nil {
+		return false
+	}
+	job.cancel()
+	return true
+}
+
+func approveStopMarkup(ownerID int64) *tg.ReplyInlineMarkup {
+	return &tg.ReplyInlineMarkup{
+		Rows: []tg.KeyboardButtonRow{{
+			Buttons: []tg.KeyboardButtonClass{
+				&tg.KeyboardButtonCallback{
+					Text: "⏹ Stop",
+					Data: []byte(fmt.Sprintf("uapprstop:%d", ownerID)),
+				},
+			},
+		}},
+	}
+}
+
+// startChannelApproveAllAsync runs /approveall for a channel/group from the
+// chat itself using the sender's own logged-in account. It posts a Stop button
+// in the chat; only admins/owners of that chat may press it there.
+func startChannelApproveAllAsync(senderID, chatID int64, channelTitle string, replyPeer tg.InputPeerClass) {
+	bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	job, ok := registerApproveJob(senderID, chatID, cancel)
+	if !ok {
+		cancel()
+		_, _ = message.NewSender(botClient.API()).To(replyPeer).StyledText(context.Background(),
+			styling.Bold("⏳ An /approveall is already running for your account. Tap Stop on the earlier message first."))
+		return
+	}
+	go func() {
+		defer func() {
+			unregisterApproveJob(job)
+			cancel()
+		}()
+		botSender := message.NewSender(botClient.API())
+		resCtx := func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), 30*time.Second)
+		}
+
+		client := ensureUserClient(senderID)
+		if client == nil {
+			rctx, rcancel := resCtx()
+			defer rcancel()
+			_, _ = botSender.To(replyPeer).Markup(accessGateMarkup()).StyledText(rctx, accessGateText()...)
+			return
+		}
+		_, _ = botSender.To(replyPeer).Markup(approveStopMarkup(senderID)).StyledText(bgCtx,
+			styling.Bold("⏳ Approving all pending join requests... Tap ⏹ Stop to cancel."))
+		approved, failed, aerr := runApproveAllOwnAccount(bgCtx, client.API(), chatID, channelTitle, func(total, failedCount, round int) {
+			log.Printf("approveall chat=%d round=%d approved=%d failed=%d", chatID, round, total, failedCount)
+		})
+		stopped := bgCtx.Err() != nil
+		rctx, rcancel := resCtx()
+		defer rcancel()
+		if aerr != nil {
+			_, _ = botSender.To(replyPeer).StyledText(rctx, styling.Bold("❌ "+aerr.Error()))
+			return
+		}
+		if stopped {
+			_, _ = botSender.To(replyPeer).StyledText(rctx, styling.Bold(fmt.Sprintf("⏹ Stopped. Approved %d pending request(s) so far (%d failed).", approved, failed)))
+			return
+		}
+		if approved == 0 && failed == 0 {
+			_, _ = botSender.To(replyPeer).StyledText(rctx, styling.Bold("✅ No pending join requests were found."))
+			return
+		}
+		_, _ = botSender.To(replyPeer).StyledText(rctx, styling.Bold(fmt.Sprintf("✅ Done. Approved %d pending request(s) (%d failed).", approved, failed)))
+	}()
+}
+
+// callbackPresserIsAdmin verifies (via the bot's own session) that presserID is
+// an admin/owner of the given channel.
+func callbackPresserIsAdmin(ctx context.Context, ch *tg.Channel, presserID int64, e tg.Entities) bool {
+	user, found := e.Users[presserID]
+	if !found {
+		return false
+	}
+	res, err := botClient.API().ChannelsGetParticipant(ctx, &tg.ChannelsGetParticipantRequest{
+		Channel:     &tg.InputChannel{ChannelID: ch.ID, AccessHash: ch.AccessHash},
+		Participant: &tg.InputPeerUser{UserID: user.ID, AccessHash: user.AccessHash},
+	})
+	if err != nil || res == nil || res.Participant == nil {
+		return false
+	}
+	switch res.Participant.(type) {
+	case *tg.ChannelParticipantAdmin, *tg.ChannelParticipantCreator:
+		return true
+	}
+	return false
 }
 
 // startUserLogin begins the interactive login for a user via bot PM.
@@ -1204,9 +1346,12 @@ func runApproveAllOwnAccount(ctx context.Context, api *tg.Client, channelID int6
 
 	totalApproved, totalFailed := 0, 0
 	for round := 1; round <= 100; round++ {
+		if ctx.Err() != nil {
+			break
+		}
 		imps, hs, nm, err := fetchPendingJoinRequestersWith(ctx, api, peer)
 		if err != nil {
-			if round == 1 {
+			if round == 1 && ctx.Err() == nil {
 				return 0, 0, fmt.Errorf("list join requests: %w\nYour account needs admin rights in this chat", err)
 			}
 			break
@@ -1220,15 +1365,22 @@ func runApproveAllOwnAccount(ctx context.Context, api *tg.Client, channelID int6
 		if progress != nil {
 			progress(totalApproved, totalFailed, round)
 		}
-		if a == 0 {
+		if a == 0 || ctx.Err() != nil {
 			break
 		}
 	}
 
-	// Announce completion inside the channel/group once requests were approved.
-	if totalApproved > 0 {
-		notice := fmt.Sprintf("✅ Pending join requests approved.\n\nApproved: %d\nFailed: %d", totalApproved, totalFailed)
-		if _, err := message.NewSender(api).To(peer).StyledText(ctx, styling.Bold(notice)); err != nil {
+	// Announce completion (or cancellation) inside the channel/group.
+	if totalApproved > 0 || ctx.Err() != nil {
+		var notice string
+		if ctx.Err() != nil {
+			notice = fmt.Sprintf("⏹ Approval stopped by admin.\n\nApproved so far: %d\nFailed: %d", totalApproved, totalFailed)
+		} else {
+			notice = fmt.Sprintf("✅ Pending join requests approved.\n\nApproved: %d\nFailed: %d", totalApproved, totalFailed)
+		}
+		noticeCtx, noticeCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer noticeCancel()
+		if _, err := message.NewSender(api).To(peer).StyledText(noticeCtx, styling.Bold(notice)); err != nil {
 			log.Printf("approveall: channel notice failed in %d: %v", channelID, err)
 		}
 	}
@@ -1760,29 +1912,14 @@ func main() {
 				_, err := sender.Answer(e, update).StyledText(ctx, text...)
 				return err
 			}
-			client := ensureUserClient(cmdSenderID)
-			if client == nil {
-				_, _ = sender.Answer(e, update).Markup(accessGateMarkup()).StyledText(ctx, accessGateText()...)
-				return nil
-			}
 			channelTitle := ""
+			var replyPeer tg.InputPeerClass = &tg.InputPeerChannel{ChannelID: p.ChannelID}
 			if ch, found := e.Channels[p.ChannelID]; found {
 				channelTitle = ch.Title
+				replyPeer = ch.AsInputPeer()
 			}
-			approved, failed, aerr := runApproveAllOwnAccount(ctx, client.API(), p.ChannelID, channelTitle, nil)
-			if aerr != nil {
-				text := []styling.StyledTextOption{
-					styling.Bold("❌ " + aerr.Error()),
-				}
-				_, _ = sender.Answer(e, update).StyledText(ctx, text...)
-				return nil
-			}
-			resultMsg := fmt.Sprintf(t(cmdSenderID, "approveall_result"), approved, failed)
-			text := []styling.StyledTextOption{
-				styling.Bold(resultMsg),
-			}
-			_, err := sender.Answer(e, update).StyledText(ctx, text...)
-			return err
+			startChannelApproveAllAsync(cmdSenderID, p.ChannelID, channelTitle, replyPeer)
+			return nil
 
 		} else if strings.HasPrefix(msg.Message, "/help") {
 			sender := message.NewSender(botClient.API())
@@ -2026,8 +2163,6 @@ func main() {
 			log.Printf("/approveall received in channel %d", pcLog.ChannelID)
 		}
 
-		sender := message.NewSender(botClient.API())
-
 		p, ok := msg.PeerID.(*tg.PeerChannel)
 		if !ok {
 			return nil
@@ -2044,32 +2179,9 @@ func main() {
 			senderID = fu.UserID
 		}
 
-		// /approveall in a channel/group: requires the sender's own logged-in
-		// account and the bot to be an admin; the account stays in the chat.
-		client := ensureUserClient(senderID)
-		if client == nil {
-			if _, err := sender.To(replyPeer).Markup(accessGateMarkup()).StyledText(ctx, accessGateText()...); err != nil {
-				log.Printf("approveall gate reply failed: %v", err)
-			}
-			return nil
-		}
-		approved, failed, aerr := runApproveAllOwnAccount(ctx, client.API(), p.ChannelID, channelTitle, nil)
-		if aerr != nil {
-			text := []styling.StyledTextOption{
-				styling.Bold("❌ " + aerr.Error()),
-			}
-			if _, err := sender.To(replyPeer).StyledText(ctx, text...); err != nil {
-				log.Printf("approveall error reply failed: %v", err)
-			}
-			return nil
-		}
-		resultMsg := fmt.Sprintf(t(senderID, "approveall_result"), approved, failed)
-		text := []styling.StyledTextOption{
-			styling.Bold(resultMsg),
-		}
-		if _, err := sender.To(replyPeer).StyledText(ctx, text...); err != nil {
-			log.Printf("approveall result reply failed: %v", err)
-		}
+		// /approveall in a channel/group runs asynchronously with a Stop button
+		// posted in the chat (only admins of the chat can stop it there).
+		startChannelApproveAllAsync(senderID, p.ChannelID, channelTitle, replyPeer)
 		return nil
 	})
 
@@ -2306,15 +2418,31 @@ func main() {
 					replyUserPM(uid, "🔐 Login required. Tap Login and connect your Telegram account, then send /approveall again.")
 					return
 				}
-				replyUserPM(uid, "⏳ Approving all pending join requests... I will keep going until every pending request is handled — do not stop the bot or log out while this runs.")
 				bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-				defer cancel()
+				job, ok := registerApproveJob(uid, chatID, cancel)
+				if !ok {
+					cancel()
+					replyUserPM(uid, "⏳ An /approveall is already running for your account. Tap Stop on the earlier message first.")
+					return
+				}
+				defer func() {
+					unregisterApproveJob(job)
+					cancel()
+				}()
+
+				stopMarkup := approveStopMarkup(uid)
+				replyUserPMWithMarkup(uid, "⏳ Approving all pending join requests... I will keep going until every pending request is handled. Tap ⏹ Stop to cancel.", stopMarkup)
 				progress := func(total, failed, round int) {
-					replyUserPM(uid, fmt.Sprintf("⏳ Still approving — round %d done: %d approved, %d failed so far. Keep the bot running; continuing until no pending requests remain.", round, total, failed))
+					replyUserPMWithMarkup(uid, fmt.Sprintf("⏳ Still approving — round %d done: %d approved, %d failed so far. Keep the bot running; continuing until no pending requests remain.", round, total, failed), stopMarkup)
 				}
 				approved, failed, aerr := runApproveAllOwnAccount(bgCtx, client.API(), chatID, "", progress)
+				stopped := bgCtx.Err() != nil
 				if aerr != nil {
 					replyUserPM(uid, "❌ "+aerr.Error())
+					return
+				}
+				if stopped {
+					replyUserPM(uid, fmt.Sprintf("⏹ Stopped. Approved %d pending request(s) so far (%d failed).\n\nYour account stayed in the chat.", approved, failed))
 					return
 				}
 				if approved == 0 && failed == 0 {
@@ -2324,6 +2452,41 @@ func main() {
 				replyUserPM(uid, fmt.Sprintf("✅ Done. Approved %d pending request(s) (%d failed).\n\nYour account stayed in the chat and a confirmation message was posted there.", approved, failed))
 			}()
 			return nil
+
+		} else if strings.HasPrefix(data, "uapprstop:") {
+			// Stop button on an approveall progress message (PM or channel).
+			// In PM only the job owner may stop it; in a channel/group only an
+			// admin/owner of that chat may stop it.
+			targetUID, perr := strconv.ParseInt(strings.TrimPrefix(data, "uapprstop:"), 10, 64)
+			if perr != nil {
+				return nil
+			}
+			presser := update.UserID
+			allowed := presser == targetUID
+			if !allowed {
+				switch peer := update.Peer.(type) {
+				case *tg.PeerChannel:
+					if ch, found := e.Channels[peer.ChannelID]; found {
+						allowed = callbackPresserIsAdmin(ctx, ch, presser, e)
+					}
+				case *tg.PeerChat:
+					allowed = isBasicGroupAdmin(ctx, botClient.API(), peer.ChatID, presser)
+				}
+			}
+			if !allowed {
+				log.Printf("uapprstop denied: presser=%d owner=%d", presser, targetUID)
+				return nil
+			}
+			if stopApproveJob(targetUID) {
+				log.Printf("approveall stop requested by %d for job owner %d", presser, targetUID)
+				text = []styling.StyledTextOption{
+					styling.Bold("⏹ Stopping the approval job..."),
+				}
+			} else {
+				text = []styling.StyledTextOption{
+					styling.Bold("ℹ️ No running approval job to stop."),
+				}
+			}
 
 		} else if data == "admin_groups" || strings.HasPrefix(data, "admin_groups:") {
 			// Server-side admin authorization: non-admins are silently ignored.
@@ -3568,11 +3731,17 @@ func parseApproveChannelArg(text string) int64 {
 // The DM is ALWAYS sent by the bot - no user session ever DMs anyone first.
 func approveJoinersWith(ctx context.Context, approveAPI *tg.Client, peer tg.InputPeerClass, importers []tg.ChatInviteImporter, hashes map[int64]int64, names map[int64]string, channelTitle string) (approved, failed int) {
 	for _, req := range importers {
+		if ctx.Err() != nil {
+			break
+		}
 		if _, err := approveAPI.MessagesHideChatJoinRequest(ctx, &tg.MessagesHideChatJoinRequestRequest{
 			Peer:     peer,
 			UserID:   &tg.InputUser{UserID: req.UserID, AccessHash: hashes[req.UserID]},
 			Approved: true,
 		}); err != nil {
+			if ctx.Err() != nil {
+				break
+			}
 			failed++
 			log.Printf("Join-request approval failed for user %d: %v", req.UserID, err)
 			continue
